@@ -1,0 +1,35 @@
+# Environment variables
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# Python virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Testing & Linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Distribution
+dist/
+build/
+*.egg-info/
+
+# Temporary files
+logs/
+*.log
+*.tmp
+
+# Trace Langchain
+.langgraph_api/
