@@ -1,36 +1,28 @@
 """Alembic environment configuration for async PostgreSQL."""
 
 import asyncio
-import os
 from logging.config import fileConfig
 
 from alembic import context
-from dotenv import load_dotenv
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-# Load environment variables from .env when running Alembic CLI locally.
-load_dotenv()
+import app.models  # noqa: F401 - ensure all ORM models are registered on Base.metadata
+from app.core.config import settings
+from app.db.base import Base
 
 # Alembic Config object providing access to values within alembic.ini.
 config = context.config
 
-# Prefer DATABASE_URL from environment/.env over the fallback in alembic.ini.
-database_url = os.getenv("DATABASE_URL")
-if database_url:
-    config.set_main_option("sqlalchemy.url", database_url)
+# Use normalized asyncpg URL from application settings (.env / environment).
+config.set_main_option("sqlalchemy.url", settings.async_database_url)
 
 # Configure Python logging from alembic.ini.
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Once `app.db.base.Base` and `app.models` are implemented, import them here
-# so `alembic revision --autogenerate` detects all ORM models:
-#   from app.db.base import Base
-#   import app.models  # noqa: F401
-#   target_metadata = Base.metadata
-target_metadata = None
+target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:

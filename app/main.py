@@ -1,0 +1,49 @@
+"""FastAPI application entrypoint."""
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.responses import RedirectResponse
+
+from app.api.v1.router import api_v1_router
+from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import register_request_logging_middleware, setup_logging
+from app.db.session import dispose_engine
+
+setup_logging()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    """Manage application startup and shutdown lifecycle resources."""
+    yield
+    await dispose_engine()
+
+
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    application = FastAPI(
+        title=settings.APP_NAME,
+        version=settings.APP_VERSION,
+        description=(
+            "Personal finance tracker API for Gmail statement/alert ingestion, "
+            "credit card cycle monitoring, deduplicated spend capture, and AI insights."
+        ),
+        lifespan=lifespan,
+    )
+
+    register_request_logging_middleware(application)
+    register_exception_handlers(application)
+
+    @application.get("/", include_in_schema=False)
+    async def root() -> RedirectResponse:
+        """Redirect root path to interactive Swagger documentation."""
+        return RedirectResponse(url="/docs")
+
+    application.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
+    return application
+
+
+app = create_app()

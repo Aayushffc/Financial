@@ -27,6 +27,10 @@ dev = [
     "ruff>=0.8",
 ]
 
+[project.scripts]
+dev = "app.cli:run_dev"
+finance = "app.cli:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 
@@ -45,11 +49,14 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-src = ["app", "tests"]
+src = ["."]
 extend-exclude = ["alembic/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
 
 [tool.mypy]
 python_version = "3.13"

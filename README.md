@@ -66,7 +66,7 @@ A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & 
 4. **Start the development server**
 
    ```bash
-   uv run uvicorn app.main:app --reload
+   uv run dev
    ```
 
 ## Quality Checks
