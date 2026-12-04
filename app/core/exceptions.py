@@ -154,7 +154,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=exc.status_code,
             content=_build_error_payload(
                 code=f"http_{exc.status_code}",
-                message=str(exc.detail),
+                message=exc.detail,
                 request=request,
             ),
             headers=exc.headers,
