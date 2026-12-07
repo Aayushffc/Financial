@@ -77,7 +77,7 @@ class StatementRepository(BaseRepository[Statement]):
 
         count_stmt = select(func.count()).select_from(Statement).where(*filters)
         total_result = await self.session.execute(count_stmt)
-        total = int(total_result.scalar_one() or 0)
+        total = total_result.scalar_one() or 0
 
         stmt = (
             select(Statement)
@@ -95,7 +95,7 @@ class StatementRepository(BaseRepository[Statement]):
         statement_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> tuple[Decimal, Decimal, int]:
-        """Sum canonical debits, credits, and count linked via ``TransactionSource.statement_id``."""
+        """Sum canonical debits/credits/count linked via ``TransactionSource.statement_id``."""
         subq = (
             select(TransactionSource.transaction_id)
             .where(
@@ -122,7 +122,7 @@ class StatementRepository(BaseRepository[Statement]):
         count = 0
         for direction, total, dir_count in result.all():
             amt = Decimal(total)
-            count += int(dir_count)
+            count += dir_count
             if direction == TransactionDirection.DEBIT:
                 debits = amt
             elif direction == TransactionDirection.CREDIT:
@@ -160,7 +160,7 @@ class StatementRepository(BaseRepository[Statement]):
         count = 0
         for direction, total, dir_count in result.all():
             amt = Decimal(total)
-            count += int(dir_count)
+            count += dir_count
             if direction == TransactionDirection.DEBIT:
                 debits = amt
             elif direction == TransactionDirection.CREDIT:

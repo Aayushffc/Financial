@@ -84,7 +84,7 @@ class TransferRepository(BaseRepository[Transfer]):
 
         count_stmt = select(func.count()).select_from(Transfer).where(*filters)
         total_result = await self.session.execute(count_stmt)
-        total = int(total_result.scalar_one() or 0)
+        total = total_result.scalar_one() or 0
 
         stmt = (
             select(Transfer)

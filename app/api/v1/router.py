@@ -7,7 +7,10 @@ from app.api.v1.endpoints.credit_cards import router as credit_cards_router
 from app.api.v1.endpoints.health import router as health_router
 from app.api.v1.endpoints.ingestion import router as ingestion_router
 from app.api.v1.endpoints.integrations import router as integrations_router
+from app.api.v1.endpoints.statements import router as statements_router
+from app.api.v1.endpoints.transaction_matches import router as transaction_matches_router
 from app.api.v1.endpoints.transactions import router as transactions_router
+from app.api.v1.endpoints.transfers import router as transfers_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(health_router, tags=["health"])
@@ -25,6 +28,21 @@ api_v1_router.include_router(
     transactions_router,
     prefix="/transactions",
     tags=["transactions"],
+)
+api_v1_router.include_router(
+    statements_router,
+    prefix="/statements",
+    tags=["statements"],
+)
+api_v1_router.include_router(
+    transfers_router,
+    prefix="/transfers",
+    tags=["transfers"],
+)
+api_v1_router.include_router(
+    transaction_matches_router,
+    prefix="/transaction-matches",
+    tags=["transaction-matches"],
 )
 api_v1_router.include_router(
     integrations_router,

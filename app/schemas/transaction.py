@@ -24,6 +24,7 @@ class TransactionSourceCreate(BaseModel):
     source_type: TransactionSourceType
     external_ref: str = Field(min_length=1, max_length=255)
     raw_financial_record_id: uuid.UUID | None = None
+    statement_id: uuid.UUID | None = None
     is_primary: bool = False
     raw_text: str | None = None
     extracted_amount: Decimal | None = Field(default=None, max_digits=14, decimal_places=2)
@@ -57,6 +58,7 @@ class TransactionSourceResponse(BaseModel):
     id: uuid.UUID
     transaction_id: uuid.UUID
     raw_financial_record_id: uuid.UUID | None = None
+    statement_id: uuid.UUID | None = None
     source_type: TransactionSourceType
     external_ref: str
     is_primary: bool

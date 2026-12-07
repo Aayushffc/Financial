@@ -1,0 +1,144 @@
+"""API endpoints for Statement upload, deduplication, listing, and reconciliation."""
+
+import base64
+import binascii
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, status
+
+from app.api.dependencies import CurrentUser, DbSession
+from app.core.exceptions import DomainValidationError
+from app.models.statement import StatementProcessingStatus, StatementType
+from app.schemas.statement import (
+    StatementCreate,
+    StatementCreateResponse,
+    StatementListResponse,
+    StatementReconciliationResponse,
+    StatementResponse,
+    StatementUpdate,
+    StatementUploadRequest,
+)
+from app.services.statement_service import StatementService
+
+router = APIRouter()
+
+
+def get_statement_service(session: DbSession) -> StatementService:
+    """Provide a StatementService bound to the active request DB session."""
+    return StatementService(session)
+
+
+StatementServiceDep = Annotated[StatementService, Depends(get_statement_service)]
+
+
+@router.get(
+    "",
+    response_model=StatementListResponse,
+    summary="List uploaded bank and credit card statements",
+)
+async def list_statements(
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+    account_id: Annotated[uuid.UUID | None, Query()] = None,
+    statement_type: Annotated[StatementType | None, Query()] = None,
+    processing_status: Annotated[StatementProcessingStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> StatementListResponse:
+    """Return paginated statements owned by the authenticated user."""
+    return await service.list_statements(
+        current_user,
+        account_id=account_id,
+        statement_type=statement_type,
+        processing_status=processing_status,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "",
+    response_model=StatementCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a statement by SHA-256 file_hash with duplicate detection",
+)
+async def create_statement(
+    payload: StatementCreate,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementCreateResponse:
+    """Register a statement document; flags duplicate uploads sharing ``file_hash``."""
+    return await service.register_statement(current_user, payload)
+
+
+@router.post(
+    "/upload",
+    response_model=StatementCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload base64-encoded statement bytes with SHA-256 duplicate detection",
+)
+async def upload_statement(
+    payload: StatementUploadRequest,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementCreateResponse:
+    """Decode uploaded statement bytes, hash them, and register or detect duplicate."""
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DomainValidationError("content_base64 must be valid base64 data") from exc
+    return await service.upload_statement(
+        current_user,
+        account_id=payload.account_id,
+        statement_type=payload.statement_type,
+        file_name=payload.file_name,
+        file_bytes=raw_bytes,
+        statement_period_start=payload.statement_period_start,
+        statement_period_end=payload.statement_period_end,
+        opening_balance=payload.opening_balance,
+        closing_balance=payload.closing_balance,
+    )
+
+
+@router.get(
+    "/{statement_id}",
+    response_model=StatementResponse,
+    summary="Get a statement by ID",
+)
+async def get_statement(
+    statement_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementResponse:
+    """Retrieve a single statement owned by the current user."""
+    return await service.get_statement(current_user, statement_id)
+
+
+@router.patch(
+    "/{statement_id}",
+    response_model=StatementResponse,
+    summary="Update statement balances, dates, or processing status",
+)
+async def update_statement(
+    statement_id: uuid.UUID,
+    payload: StatementUpdate,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementResponse:
+    """Update extracted statement metadata or processing lifecycle status."""
+    return await service.update_statement(current_user, statement_id, payload)
+
+
+@router.get(
+    "/{statement_id}/reconcile",
+    response_model=StatementReconciliationResponse,
+    summary="Reconcile statement opening/closing balances against ledger transactions",
+)
+async def reconcile_statement(
+    statement_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementReconciliationResponse:
+    """Verify extracted ledger transactions against statement opening and closing balances."""
+    return await service.reconcile_statement(current_user, statement_id)

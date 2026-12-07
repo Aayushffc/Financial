@@ -79,7 +79,7 @@ class TransactionMatchRepository(BaseRepository[TransactionMatch]):
 
         count_stmt = select(func.count()).select_from(TransactionMatch).where(*filters)
         total_result = await self.session.execute(count_stmt)
-        total = int(total_result.scalar_one() or 0)
+        total = total_result.scalar_one() or 0
 
         stmt = (
             select(TransactionMatch)

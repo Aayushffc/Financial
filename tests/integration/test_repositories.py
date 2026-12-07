@@ -22,6 +22,7 @@ from app.models.raw_financial_record import (
     RawSourceType,
     RecordProcessingStatus,
 )
+from app.models.statement import StatementProcessingStatus, StatementType
 from app.models.transaction import (
     PaymentMethod,
     Transaction,
@@ -29,7 +30,10 @@ from app.models.transaction import (
     TransactionKind,
     TransactionStatus,
 )
+from app.models.transaction_match import MatchStatus
 from app.models.transaction_source import TransactionSource, TransactionSourceType
+from app.models.transfer import TransferStatus, TransferType
+from app.models.user import User
 from app.repositories import (
     CreditCardRepository,
     EmailAttachmentRepository,
@@ -39,10 +43,19 @@ from app.repositories import (
     IngestionJobRepository,
     OAuthCredentialRepository,
     RawFinancialRecordRepository,
+    StatementRepository,
+    TransactionMatchRepository,
     TransactionRepository,
     TransactionSourceRepository,
+    TransferRepository,
     UserRepository,
 )
+from app.schemas.statement import StatementCreate
+from app.schemas.transaction_match import CandidateMatchEvaluateRequest
+from app.schemas.transfer import TransferCreate
+from app.services.statement_service import StatementService
+from app.services.transaction_match_service import TransactionMatchService
+from app.services.transfer_service import TransferService
 
 
 @pytest.fixture
@@ -401,3 +414,178 @@ async def test_phase3_core_ledger_persistence_and_constraints(
     async with db_session.begin_nested():
         with pytest.raises(IntegrityError):
             await account_repo.delete(card_acc)
+
+
+@pytest.mark.integration
+async def test_phase3_batch2_statements_transfers_and_matches(
+    db_session: AsyncSession,
+) -> None:
+    """Verify Batch 2 Neon PostgreSQL persistence, constraints, transfers, and matching."""
+    user_repo = UserRepository(db_session)
+    account_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+    source_repo = TransactionSourceRepository(db_session)
+    stmt_repo = StatementRepository(db_session)
+    transfer_repo = TransferRepository(db_session)
+    match_repo = TransactionMatchRepository(db_session)
+    _ = (stmt_repo, transfer_repo, match_repo)
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"batch2-a-{uuid.uuid4()}@example.com",
+        full_name="Batch2 User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"batch2-b-{uuid.uuid4()}@example.com",
+        full_name="Batch2 User B",
+    )
+
+    savings = FinancialAccount(
+        user_id=user_a.id,
+        name="HDFC Savings",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("60000.00"),
+        is_active=True,
+    )
+    card_acc = FinancialAccount(
+        user_id=user_a.id,
+        name="SBI SimplyCLICK",
+        account_type=AccountType.CREDIT_CARD,
+        currency="INR",
+        current_balance=Decimal("12000.00"),
+        is_active=True,
+    )
+    await account_repo.add(savings)
+    await account_repo.add(card_acc)
+
+    stmt_svc = StatementService(db_session)
+    transfer_svc = TransferService(db_session)
+    match_svc = TransactionMatchService(db_session)
+
+    # 1. Statement registration & duplicate hash detection on PostgreSQL
+    file_hash = f"{uuid.uuid4().hex}{uuid.uuid4().hex}"
+    reg_1 = await stmt_svc.register_statement(
+        user_a,
+        StatementCreate(
+            account_id=savings.id,
+            statement_type=StatementType.BANK,
+            file_name="hdfc-apr.pdf",
+            file_hash=file_hash,
+            opening_balance=Decimal("60000.00"),
+            closing_balance=Decimal("50000.00"),
+            statement_period_start=datetime(2026, 4, 1, tzinfo=UTC).date(),
+            statement_period_end=datetime(2026, 4, 30, tzinfo=UTC).date(),
+            processing_status=StatementProcessingStatus.COMPLETED,
+        ),
+    )
+    assert reg_1.duplicate_detected is False
+
+    reg_dup = await stmt_svc.register_statement(
+        user_a,
+        StatementCreate(
+            account_id=savings.id,
+            statement_type=StatementType.BANK,
+            file_name="hdfc-apr-dup.pdf",
+            file_hash=file_hash,
+        ),
+    )
+    assert reg_dup.duplicate_detected is True
+    assert reg_dup.statement.id == reg_1.statement.id
+
+    # Cross-tenant DB isolation: User B cannot link a statement to User A's account
+    async with db_session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await stmt_repo.add(
+                StatementService(db_session).statement_repo.model(
+                    user_id=user_b.id,
+                    account_id=savings.id,
+                    statement_type=StatementType.BANK,
+                    file_name="evil.pdf",
+                    file_hash="e" * 64,
+                )
+            )
+
+    # 2. Credit card bill settlement & reversal preserving original transactions
+    bill_pay = await transfer_svc.create_transfer(
+        user_a,
+        TransferCreate(
+            from_account_id=savings.id,
+            to_account_id=card_acc.id,
+            transfer_type=TransferType.CARD_BILL_PAYMENT,
+            amount=Decimal("10000.00"),
+            occurred_at=datetime(2026, 4, 5, 10, 0, tzinfo=UTC),
+        ),
+    )
+    assert savings.current_balance == Decimal("50000.00")
+    assert card_acc.current_balance == Decimal("2000.00")
+
+    reconcile = await stmt_svc.reconcile_statement(user_a, reg_1.statement.id)
+    assert reconcile.is_balanced is True
+    assert reconcile.ledger_debits == Decimal("10000.00")
+
+    reversed_tr = await transfer_svc.reverse_transfer(user_a, bill_pay.id)
+    assert reversed_tr.status == TransferStatus.REVERSED
+    assert savings.current_balance == Decimal("60000.00")
+    assert card_acc.current_balance == Decimal("12000.00")
+    assert await tx_repo.get_by_id_for_user(bill_pay.outgoing_transaction_id, user_a.id) is not None
+    assert await tx_repo.get_by_id_for_user(bill_pay.incoming_transaction_id, user_a.id) is not None
+
+    # 3. Same event in Gmail + Statement consolidates onto one canonical Transaction
+    amz_tx = Transaction(
+        user_id=user_a.id,
+        account_id=card_acc.id,
+        direction=TransactionDirection.DEBIT,
+        kind=TransactionKind.EXPENSE,
+        amount=Decimal("1500.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 4, 6, 15, 0, tzinfo=UTC),
+        merchant_name="Amazon",
+        description="Amazon order",
+        payment_method=PaymentMethod.CREDIT_CARD,
+        status=TransactionStatus.POSTED,
+    )
+    await tx_repo.add(amz_tx)
+    await source_repo.add(
+        TransactionSource(
+            user_id=user_a.id,
+            transaction_id=amz_tx.id,
+            source_type=TransactionSourceType.GMAIL_EMAIL,
+            external_ref=f"gmail:pg-amz-{uuid.uuid4()}",
+            is_primary=True,
+        )
+    )
+
+    eval_match = await match_svc.evaluate_candidate(
+        user_a,
+        CandidateMatchEvaluateRequest(
+            account_id=card_acc.id,
+            amount=Decimal("1500.00"),
+            occurred_at=datetime(2026, 4, 6, 16, 0, tzinfo=UTC),
+            merchant_name="AMAZON INDIA",
+            source_type=TransactionSourceType.CARD_STATEMENT_LINE,
+            external_ref=f"stmt:pg-amz-{uuid.uuid4()}",
+            statement_id=reg_1.statement.id,
+        ),
+    )
+    assert eval_match.outcome == "auto_confirmed"
+    assert eval_match.match is not None
+    assert eval_match.match.status == MatchStatus.AUTO_CONFIRMED
+    assert len(await source_repo.list_by_transaction(amz_tx.id, user_a.id)) == 2
+
+    # Same amount + different merchant is NOT automatically matched
+    eval_diff = await match_svc.evaluate_candidate(
+        user_a,
+        CandidateMatchEvaluateRequest(
+            account_id=card_acc.id,
+            amount=Decimal("1500.00"),
+            occurred_at=datetime(2026, 4, 6, 17, 0, tzinfo=UTC),
+            merchant_name="Zomato",
+            source_type=TransactionSourceType.CARD_STATEMENT_LINE,
+            external_ref=f"stmt:pg-zom-{uuid.uuid4()}",
+        ),
+    )
+    assert eval_diff.outcome == "no_match"
+    assert len(await source_repo.list_by_transaction(amz_tx.id, user_a.id)) == 2
+
+    # Keep User type referenced cleanly for strict checks
+    assert isinstance(user_b, User)
