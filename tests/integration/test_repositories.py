@@ -16,12 +16,14 @@ from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachm
 from app.models.financial_account import AccountType, FinancialAccount
 from app.models.financial_connection import ConnectionProvider, ConnectionStatus
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
+from app.models.merchant import Merchant, MerchantAlias
 from app.models.raw_financial_record import (
     EmailClassification,
     RawFinancialRecord,
     RawSourceType,
     RecordProcessingStatus,
 )
+from app.models.scheduled_spend import RecurrenceFrequency, RecurringPatternKind, ScheduledSpend
 from app.models.statement import StatementProcessingStatus, StatementType
 from app.models.transaction import (
     PaymentMethod,
@@ -41,8 +43,11 @@ from app.repositories import (
     FinancialAccountRepository,
     FinancialConnectionRepository,
     IngestionJobRepository,
+    MerchantAliasRepository,
+    MerchantRepository,
     OAuthCredentialRepository,
     RawFinancialRecordRepository,
+    ScheduledSpendRepository,
     StatementRepository,
     TransactionMatchRepository,
     TransactionRepository,
@@ -50,9 +55,20 @@ from app.repositories import (
     TransferRepository,
     UserRepository,
 )
+from app.schemas.merchant import MerchantCreate, MerchantResolveRequest
+from app.schemas.scheduled_spend import RecurringDetectionRequest
 from app.schemas.statement import StatementCreate
-from app.schemas.transaction_match import CandidateMatchEvaluateRequest
+from app.schemas.transaction_match import (
+    CandidateMatchEvaluateRequest,
+    DuplicateScanRequest,
+    PendingToSettledScanRequest,
+    RefundMatchRequest,
+    StatementLineInput,
+    StatementReconcileLinesRequest,
+)
 from app.schemas.transfer import TransferCreate
+from app.services.merchant_service import MerchantService
+from app.services.scheduled_spend_service import ScheduledSpendService
 from app.services.statement_service import StatementService
 from app.services.transaction_match_service import TransactionMatchService
 from app.services.transfer_service import TransferService
@@ -589,3 +605,347 @@ async def test_phase3_batch2_statements_transfers_and_matches(
 
     # Keep User type referenced cleanly for strict checks
     assert isinstance(user_b, User)
+
+
+@pytest.mark.integration
+async def test_phase4_batch2_merchants_aliases_and_isolation(
+    db_session: AsyncSession,
+) -> None:
+    """Verify PostgreSQL Merchant/MerchantAlias persistence, merging, and composite FK isolation."""
+    user_repo = UserRepository(db_session)
+    account_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+    merchant_repo = MerchantRepository(db_session)
+    alias_repo = MerchantAliasRepository(db_session)
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"merchant-a-{uuid.uuid4()}@example.com",
+        full_name="Merchant User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"merchant-b-{uuid.uuid4()}@example.com",
+        full_name="Merchant User B",
+    )
+
+    acc_a = FinancialAccount(
+        user_id=user_a.id,
+        name="HDFC Savings",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("25000.00"),
+        is_active=True,
+    )
+    await account_repo.add(acc_a)
+
+    tx = Transaction(
+        user_id=user_a.id,
+        account_id=acc_a.id,
+        direction=TransactionDirection.DEBIT,
+        kind=TransactionKind.EXPENSE,
+        amount=Decimal("1499.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+        merchant_name="AMZN MKTP IN*R8492A",
+        description="AMZN MKTP IN*R8492A purchase",
+        payment_method=PaymentMethod.CREDIT_CARD,
+        status=TransactionStatus.POSTED,
+    )
+    await tx_repo.add(tx)
+
+    merchant_svc = MerchantService(db_session)
+    resolved_tx = await merchant_svc.resolve_transaction_merchant(user_a, tx.id)
+    assert resolved_tx.merchant_id is not None
+    assert resolved_tx.merchant_name == "Amazon"
+    assert resolved_tx.category == "Shopping"
+
+    loaded_amazon = await merchant_repo.get_by_id_for_user(resolved_tx.merchant_id, user_a.id)
+    assert loaded_amazon is not None
+    assert loaded_amazon.transaction_count == 1
+    assert len(loaded_amazon.aliases) == 1
+
+    # Merging a duplicate merchant moves aliases cleanly in PostgreSQL
+    dup_resp = await merchant_svc.create_merchant(
+        user_a,
+        MerchantCreate(canonical_name="Amazon Seller Services", aliases=["AMZN SELLER"]),
+    )
+    merged = await merchant_svc.merge_merchants(
+        user_a,
+        target_merchant_id=loaded_amazon.id,
+        source_merchant_id=dup_resp.id,
+    )
+    assert any(a.normalized_alias == "amznseller" for a in merged.aliases)
+    assert await merchant_repo.get_by_id_for_user(dup_resp.id, user_a.id) is None
+
+    # Repeat noisy lookup hits learned alias
+    repeat = await merchant_svc.resolve_merchant(
+        user_a,
+        MerchantResolveRequest(raw_merchant_name="AMZN SELLER"),
+    )
+    assert repeat.merchant_id == loaded_amazon.id
+    assert repeat.match_source == "user_alias"
+
+    # Composite FK tenant isolation: User B cannot bind an alias or tx to User A's Merchant
+    async with db_session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await alias_repo.add(
+                MerchantAlias(
+                    user_id=user_b.id,
+                    merchant_id=loaded_amazon.id,
+                    raw_pattern="HIJACK",
+                    normalized_alias="hijack",
+                )
+            )
+    assert isinstance(Merchant, type)
+
+
+@pytest.mark.integration
+async def test_phase4_batch4_advanced_reconciliation(
+    db_session: AsyncSession,
+) -> None:
+    """Verify PostgreSQL refund matching, pending-to-settled consolidation, and statement lines."""
+    user_repo = UserRepository(db_session)
+    account_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+    source_repo = TransactionSourceRepository(db_session)
+
+    user, _ = await user_repo.get_or_create_dev_user(
+        email=f"batch4-{uuid.uuid4()}@example.com",
+        full_name="Batch4 User",
+    )
+    acc = FinancialAccount(
+        user_id=user.id,
+        name="Axis Savings",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("40000.00"),
+        is_active=True,
+    )
+    await account_repo.add(acc)
+
+    stmt_svc = StatementService(db_session)
+    reg_stmt = await stmt_svc.register_statement(
+        user,
+        StatementCreate(
+            account_id=acc.id,
+            statement_type=StatementType.BANK,
+            file_name="axis-may.pdf",
+            file_hash=f"{uuid.uuid4().hex}{uuid.uuid4().hex}",
+            opening_balance=Decimal("40000.00"),
+            closing_balance=Decimal("39550.00"),
+            statement_period_start=datetime(2026, 5, 1, tzinfo=UTC).date(),
+            statement_period_end=datetime(2026, 5, 31, tzinfo=UTC).date(),
+        ),
+    )
+
+    # 1. Refund match in PostgreSQL preserves both purchase and refund
+    purchase = Transaction(
+        user_id=user.id,
+        account_id=acc.id,
+        direction=TransactionDirection.DEBIT,
+        kind=TransactionKind.EXPENSE,
+        amount=Decimal("1800.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 5, 2, 10, 0, tzinfo=UTC),
+        merchant_name="Flipkart",
+        description="Order 1",
+        payment_method=PaymentMethod.UPI,
+        status=TransactionStatus.POSTED,
+    )
+    refund = Transaction(
+        user_id=user.id,
+        account_id=acc.id,
+        direction=TransactionDirection.CREDIT,
+        kind=TransactionKind.REFUND,
+        amount=Decimal("1800.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 5, 6, 12, 0, tzinfo=UTC),
+        merchant_name="Flipkart",
+        description="Order 1 refund",
+        payment_method=PaymentMethod.UPI,
+        status=TransactionStatus.POSTED,
+    )
+    await tx_repo.add(purchase)
+    await tx_repo.add(refund)
+
+    # 2. Pending-to-settled pair in PostgreSQL consolidates onto settled transaction
+    pending_tx = Transaction(
+        user_id=user.id,
+        account_id=acc.id,
+        direction=TransactionDirection.DEBIT,
+        kind=TransactionKind.EXPENSE,
+        amount=Decimal("450.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 5, 10, 20, 0, tzinfo=UTC),
+        merchant_name="Swiggy",
+        description="Pending food",
+        payment_method=PaymentMethod.UPI,
+        status=TransactionStatus.PENDING,
+    )
+    settled_tx = Transaction(
+        user_id=user.id,
+        account_id=acc.id,
+        direction=TransactionDirection.DEBIT,
+        kind=TransactionKind.EXPENSE,
+        amount=Decimal("450.00"),
+        currency="INR",
+        occurred_at=datetime(2026, 5, 11, 8, 0, tzinfo=UTC),
+        merchant_name="Swiggy",
+        description="Settled food",
+        payment_method=PaymentMethod.UPI,
+        status=TransactionStatus.POSTED,
+    )
+    await tx_repo.add(pending_tx)
+    await tx_repo.add(settled_tx)
+    await source_repo.add(
+        TransactionSource(
+            user_id=user.id,
+            transaction_id=pending_tx.id,
+            source_type=TransactionSourceType.MANUAL_NL,
+            external_ref=f"nl:{uuid.uuid4()}",
+            is_primary=True,
+        )
+    )
+
+    match_svc = TransactionMatchService(db_session)
+    refund_scan = await match_svc.match_refunds(
+        user,
+        RefundMatchRequest(auto_confirm=True),
+    )
+    assert refund_scan.auto_confirmed == 1
+    assert await tx_repo.get_by_id_for_user(purchase.id, user.id) is not None
+    assert await tx_repo.get_by_id_for_user(refund.id, user.id) is not None
+
+    pending_scan = await match_svc.match_pending_to_settled(
+        user,
+        PendingToSettledScanRequest(auto_confirm_exact=True),
+    )
+    assert pending_scan.auto_confirmed == 1
+    assert await tx_repo.get_by_id_for_user(pending_tx.id, user.id) is None
+    assert len(await source_repo.list_by_transaction(settled_tx.id, user.id)) == 1
+
+    # 3. Statement line batch reconciliation links to settled_tx and balances opening->closing
+    reconcile_res = await match_svc.reconcile_statement_lines(
+        user,
+        reg_stmt.statement.id,
+        StatementReconcileLinesRequest(
+            lines=[
+                StatementLineInput(
+                    external_ref=f"stmt:{uuid.uuid4()}",
+                    amount=Decimal("450.00"),
+                    direction=TransactionDirection.DEBIT,
+                    occurred_at=datetime(2026, 5, 11, 9, 0, tzinfo=UTC),
+                    merchant_name="Swiggy",
+                    description="Swiggy bank stmt line",
+                )
+            ]
+        ),
+    )
+    assert reconcile_res.matched_auto == 1
+    assert reconcile_res.balance_reconciliation.is_balanced is True
+    assert len(await source_repo.list_by_transaction(settled_tx.id, user.id)) == 2
+    assert isinstance(DuplicateScanRequest, type)
+
+
+@pytest.mark.integration
+async def test_phase4_batch5_recurring_detection_and_persistence(
+    db_session: AsyncSession,
+) -> None:
+    """Verify PostgreSQL ScheduledSpend detection, idempotency, forecast, and FK isolation."""
+    user_repo = UserRepository(db_session)
+    account_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+    sched_repo = ScheduledSpendRepository(db_session)
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"rec-a-{uuid.uuid4()}@example.com",
+        full_name="Recurring User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"rec-b-{uuid.uuid4()}@example.com",
+        full_name="Recurring User B",
+    )
+
+    acc_a = FinancialAccount(
+        user_id=user_a.id,
+        name="HDFC Bank",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("80000.00"),
+        is_active=True,
+    )
+    await account_repo.add(acc_a)
+
+    for m in (1, 2, 3):
+        await tx_repo.add(
+            Transaction(
+                user_id=user_a.id,
+                account_id=acc_a.id,
+                direction=TransactionDirection.DEBIT,
+                kind=TransactionKind.EXPENSE,
+                amount=Decimal("649.00"),
+                currency="INR",
+                occurred_at=datetime(2026, m, 5, 10, 0, tzinfo=UTC),
+                merchant_name="Netflix",
+                description="Netflix Plan",
+                category="Entertainment",
+                payment_method=PaymentMethod.CREDIT_CARD,
+                status=TransactionStatus.POSTED,
+            )
+        )
+        await tx_repo.add(
+            Transaction(
+                user_id=user_a.id,
+                account_id=acc_a.id,
+                direction=TransactionDirection.CREDIT,
+                kind=TransactionKind.INCOME,
+                amount=Decimal("90000.00"),
+                currency="INR",
+                occurred_at=datetime(2026, m, 28, 12, 0, tzinfo=UTC),
+                merchant_name="Employer Pvt Ltd",
+                description="Monthly Salary",
+                category="Salary and income",
+                payment_method=PaymentMethod.BANK_TRANSFER,
+                status=TransactionStatus.POSTED,
+            )
+        )
+
+    sched_svc = ScheduledSpendService(db_session)
+    first = await sched_svc.detect_recurring_transactions(
+        user_a,
+        RecurringDetectionRequest(as_of=datetime(2026, 4, 1, tzinfo=UTC).date(), persist=True),
+    )
+    assert first.patterns_detected == 2
+    assert first.created_rules == 2
+
+    second = await sched_svc.detect_recurring_transactions(
+        user_a,
+        RecurringDetectionRequest(as_of=datetime(2026, 4, 1, tzinfo=UTC).date(), persist=True),
+    )
+    assert second.created_rules == 0
+    assert second.updated_rules == 2
+
+    forecast = await sched_svc.forecast_upcoming(
+        user_a,
+        horizon_days=30,
+        as_of=datetime(2026, 4, 1, tzinfo=UTC).date(),
+    )
+    assert forecast.total_expected_inflows == Decimal("90000.00")
+    assert forecast.total_expected_outflows == Decimal("649.00")
+
+    # Cross-tenant composite FK isolation: User B cannot bind ScheduledSpend to User A's account
+    async with db_session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await sched_repo.add(
+                ScheduledSpend(
+                    user_id=user_b.id,
+                    account_id=acc_a.id,
+                    name="Cross Tenant Sub",
+                    pattern_key=f"cross:{uuid.uuid4()}",
+                    pattern_kind=RecurringPatternKind.SUBSCRIPTION,
+                    direction=TransactionDirection.DEBIT,
+                    category="Entertainment",
+                    expected_amount=Decimal("500.00"),
+                    frequency=RecurrenceFrequency.MONTHLY,
+                    next_due_date=datetime(2026, 4, 15, tzinfo=UTC).date(),
+                )
+            )

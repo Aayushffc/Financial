@@ -79,6 +79,7 @@ def _serialize_transaction(
         amount=tx.amount,
         currency=tx.currency,
         occurred_at=tx.occurred_at,
+        merchant_id=tx.merchant_id,
         merchant_name=tx.merchant_name,
         description=tx.description,
         category=tx.category,
