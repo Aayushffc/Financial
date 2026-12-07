@@ -10,12 +10,18 @@ from app.models.financial_connection import (
     FinancialConnection,
 )
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
+from app.models.merchant import Merchant, MerchantAlias
 from app.models.oauth_credential import OAuthCredential
 from app.models.raw_financial_record import (
     EmailClassification,
     RawFinancialRecord,
     RawSourceType,
     RecordProcessingStatus,
+)
+from app.models.scheduled_spend import (
+    RecurrenceFrequency,
+    RecurringPatternKind,
+    ScheduledSpend,
 )
 from app.models.statement import (
     Statement,
@@ -52,11 +58,16 @@ __all__ = [
     "IngestionJobType",
     "MatchStatus",
     "MealContext",
+    "Merchant",
+    "MerchantAlias",
     "OAuthCredential",
     "PaymentMethod",
     "RawFinancialRecord",
     "RawSourceType",
     "RecordProcessingStatus",
+    "RecurrenceFrequency",
+    "RecurringPatternKind",
+    "ScheduledSpend",
     "Statement",
     "StatementProcessingStatus",
     "StatementType",

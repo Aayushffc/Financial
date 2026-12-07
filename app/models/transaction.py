@@ -25,6 +25,7 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, enum_values
 
 if TYPE_CHECKING:
     from app.models.financial_account import FinancialAccount
+    from app.models.merchant import Merchant
     from app.models.transaction_source import TransactionSource
     from app.models.user import User
 
@@ -88,6 +89,12 @@ class Transaction(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_transactions_account_user",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["merchant_id", "user_id"],
+            ["merchants.id", "merchants.user_id"],
+            name="fk_transactions_merchant_user",
+            ondelete="SET NULL",
+        ),
         CheckConstraint("amount > 0", name="amount_positive"),
         Index("ix_transactions_user_occurred", "user_id", "occurred_at"),
         Index("ix_transactions_account_occurred", "account_id", "occurred_at"),
@@ -135,6 +142,11 @@ class Transaction(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    merchant_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+        index=True,
+    )
     merchant_name: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     category: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
@@ -171,10 +183,14 @@ class Transaction(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    user: Mapped["User"] = relationship(overlaps="account,transactions")
+    user: Mapped["User"] = relationship(overlaps="account,transactions,merchant")
     account: Mapped["FinancialAccount"] = relationship(
         back_populates="transactions",
-        overlaps="user",
+        overlaps="user,merchant,transactions",
+    )
+    merchant: Mapped["Merchant | None"] = relationship(
+        back_populates="transactions",
+        overlaps="user,account,transactions",
     )
     sources: Mapped[list["TransactionSource"]] = relationship(
         back_populates="transaction",

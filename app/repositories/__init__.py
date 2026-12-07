@@ -7,8 +7,10 @@ from app.repositories.email_attachment_repository import EmailAttachmentReposito
 from app.repositories.email_sync_repository import EmailSyncRepository
 from app.repositories.financial_connection_repository import FinancialConnectionRepository
 from app.repositories.ingestion_job_repository import IngestionJobRepository
+from app.repositories.merchant_repository import MerchantAliasRepository, MerchantRepository
 from app.repositories.oauth_credential_repository import OAuthCredentialRepository
 from app.repositories.raw_financial_record_repository import RawFinancialRecordRepository
+from app.repositories.scheduled_spend_repository import ScheduledSpendRepository
 from app.repositories.statement_repository import StatementRepository
 from app.repositories.transaction_match_repository import TransactionMatchRepository
 from app.repositories.transaction_repository import (
@@ -26,8 +28,11 @@ __all__ = [
     "FinancialAccountRepository",
     "FinancialConnectionRepository",
     "IngestionJobRepository",
+    "MerchantAliasRepository",
+    "MerchantRepository",
     "OAuthCredentialRepository",
     "RawFinancialRecordRepository",
+    "ScheduledSpendRepository",
     "StatementRepository",
     "TransactionMatchRepository",
     "TransactionRepository",

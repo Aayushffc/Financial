@@ -19,7 +19,12 @@ from app.schemas.statement import (
     StatementUpdate,
     StatementUploadRequest,
 )
+from app.schemas.transaction_match import (
+    StatementReconcileLinesRequest,
+    StatementReconcileLinesResponse,
+)
 from app.services.statement_service import StatementService
+from app.services.transaction_match_service import TransactionMatchService
 
 router = APIRouter()
 
@@ -29,7 +34,16 @@ def get_statement_service(session: DbSession) -> StatementService:
     return StatementService(session)
 
 
+def get_match_service_for_statement(session: DbSession) -> TransactionMatchService:
+    """Provide a TransactionMatchService bound to the active request DB session."""
+    return TransactionMatchService(session)
+
+
 StatementServiceDep = Annotated[StatementService, Depends(get_statement_service)]
+StatementMatchServiceDep = Annotated[
+    TransactionMatchService,
+    Depends(get_match_service_for_statement),
+]
 
 
 @router.get(
@@ -142,3 +156,18 @@ async def reconcile_statement(
 ) -> StatementReconciliationResponse:
     """Verify extracted ledger transactions against statement opening and closing balances."""
     return await service.reconcile_statement(current_user, statement_id)
+
+
+@router.post(
+    "/{statement_id}/reconcile-lines",
+    response_model=StatementReconcileLinesResponse,
+    summary="Reconcile extracted statement lines against canonical ledger transactions",
+)
+async def reconcile_statement_lines(
+    statement_id: uuid.UUID,
+    payload: StatementReconcileLinesRequest,
+    current_user: CurrentUser,
+    service: StatementMatchServiceDep,
+) -> StatementReconcileLinesResponse:
+    """Match extracted statement lines to ledger transactions and verify balances."""
+    return await service.reconcile_statement_lines(current_user, statement_id, payload)

@@ -12,6 +12,18 @@ from app.models.transaction import (
     TransactionKind,
     TransactionStatus,
 )
+from app.schemas.categorization import (
+    CategoryOverrideRequest,
+    TransactionBatchCategorizeRequest,
+    TransactionBatchCategorizeResponse,
+    TransactionCategorizeApplyRequest,
+    TransactionCategorizeApplyResponse,
+)
+from app.schemas.normalization import (
+    NormalizedTransactionResult,
+    TransactionNormalizeApplyRequest,
+    TransactionNormalizeRequest,
+)
 from app.schemas.transaction import (
     TransactionCreate,
     TransactionCreateResponse,
@@ -21,6 +33,9 @@ from app.schemas.transaction import (
     TransactionSourceResponse,
     TransactionUpdate,
 )
+from app.services.merchant_service import MerchantService
+from app.services.transaction_categorization_service import TransactionCategorizationService
+from app.services.transaction_normalization_service import TransactionNormalizationService
 from app.services.transaction_service import TransactionService
 
 router = APIRouter()
@@ -31,7 +46,78 @@ def get_transaction_service(session: DbSession) -> TransactionService:
     return TransactionService(session)
 
 
+def get_transaction_normalization_service(
+    session: DbSession,
+) -> TransactionNormalizationService:
+    """Provide a TransactionNormalizationService bound to the active request DB session."""
+    return TransactionNormalizationService(session)
+
+
+def get_merchant_service_for_tx(session: DbSession) -> MerchantService:
+    """Provide a MerchantService bound to the active request DB session."""
+    return MerchantService(session)
+
+
+def get_categorization_service_for_tx(
+    session: DbSession,
+) -> TransactionCategorizationService:
+    """Provide a TransactionCategorizationService bound to the active DB session."""
+    return TransactionCategorizationService(session)
+
+
 TransactionServiceDep = Annotated[TransactionService, Depends(get_transaction_service)]
+NormalizationServiceDep = Annotated[
+    TransactionNormalizationService,
+    Depends(get_transaction_normalization_service),
+]
+TxMerchantServiceDep = Annotated[MerchantService, Depends(get_merchant_service_for_tx)]
+TxCategorizationServiceDep = Annotated[
+    TransactionCategorizationService,
+    Depends(get_categorization_service_for_tx),
+]
+
+
+@router.post(
+    "/categorize-batch",
+    response_model=TransactionBatchCategorizeResponse,
+    summary="Categorize uncategorized user transactions in batch",
+)
+async def categorize_transactions_batch(
+    payload: TransactionBatchCategorizeRequest,
+    current_user: CurrentUser,
+    service: TxCategorizationServiceDep,
+) -> TransactionBatchCategorizeResponse:
+    """Batch-classify transactions using deterministic rules, merchants, and optional LLM."""
+    return await service.categorize_batch(current_user, payload)
+
+
+@router.post(
+    "/normalize",
+    response_model=NormalizedTransactionResult,
+    summary="Normalize raw transaction descriptions, merchants, dates, currencies, and refs",
+)
+async def normalize_transaction_payload(
+    payload: TransactionNormalizeRequest,
+    current_user: CurrentUser,
+    service: NormalizationServiceDep,
+) -> NormalizedTransactionResult:
+    """Standardize raw transaction attributes while preserving the original description."""
+    _ = current_user
+    return service.normalize_payload(payload)
+
+
+@router.post(
+    "/normalize-record/{raw_record_id}",
+    response_model=NormalizedTransactionResult,
+    summary="Normalize an extracted RawFinancialRecord without mutating source history",
+)
+async def normalize_raw_financial_record(
+    raw_record_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: NormalizationServiceDep,
+) -> NormalizedTransactionResult:
+    """Normalize extracted transaction fields from a stored raw financial record."""
+    return await service.normalize_raw_record(current_user, raw_record_id)
 
 
 @router.get(
@@ -123,6 +209,70 @@ async def delete_transaction(
 ) -> None:
     """Delete a canonical transaction owned by the current user."""
     await service.delete_transaction(current_user, transaction_id)
+
+
+@router.post(
+    "/{transaction_id}/normalize",
+    response_model=TransactionResponse,
+    summary="Normalize an existing canonical transaction while preserving raw description",
+)
+async def normalize_existing_transaction(
+    transaction_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: NormalizationServiceDep,
+    payload: TransactionNormalizeApplyRequest | None = None,
+) -> TransactionResponse:
+    """Clean description/merchant/currency on a stored transaction and preserve original text."""
+    return await service.normalize_existing_transaction(current_user, transaction_id, payload)
+
+
+@router.post(
+    "/{transaction_id}/resolve-merchant",
+    response_model=TransactionResponse,
+    summary="Resolve canonical merchant identity and default category for a transaction",
+)
+async def resolve_transaction_merchant(
+    transaction_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: TxMerchantServiceDep,
+    apply_category_if_empty: Annotated[bool, Query()] = True,
+) -> TransactionResponse:
+    """Bind canonical Merchant ID/name and optionally apply merchant category."""
+    return await service.resolve_transaction_merchant(
+        current_user,
+        transaction_id,
+        apply_category_if_empty=apply_category_if_empty,
+    )
+
+
+@router.post(
+    "/{transaction_id}/categorize",
+    response_model=TransactionCategorizeApplyResponse,
+    summary="Categorize a stored canonical transaction with confidence and provenance",
+)
+async def categorize_stored_transaction(
+    transaction_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: TxCategorizationServiceDep,
+    payload: TransactionCategorizeApplyRequest | None = None,
+) -> TransactionCategorizeApplyResponse:
+    """Classify and persist category/subcategory on an existing transaction."""
+    return await service.categorize_transaction(current_user, transaction_id, payload)
+
+
+@router.post(
+    "/{transaction_id}/category-override",
+    response_model=TransactionCategorizeApplyResponse,
+    summary="Override a transaction category and optionally teach the linked merchant",
+)
+async def override_transaction_category(
+    transaction_id: uuid.UUID,
+    payload: CategoryOverrideRequest,
+    current_user: CurrentUser,
+    service: TxCategorizationServiceDep,
+) -> TransactionCategorizeApplyResponse:
+    """Apply an explicit user category and persist merchant association learning."""
+    return await service.override_category(current_user, transaction_id, payload)
 
 
 @router.post(
