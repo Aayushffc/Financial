@@ -87,4 +87,7 @@ class TestMerchantSimilarity:
         sim_diff = compute_merchant_similarity("Swiggy", "Uber")
         assert sim_diff is not None and sim_diff < 0.3
 
+        sim_zomato = compute_merchant_similarity("Amazon", "Zomato")
+        assert sim_zomato == 0.0
+
         assert compute_merchant_similarity("Amazon", None) is None

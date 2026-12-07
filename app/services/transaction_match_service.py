@@ -66,7 +66,8 @@ def compute_merchant_similarity(left: str | None, right: str | None) -> float | 
         and (raw_left in raw_right or raw_right in raw_left)
     ):
         return 0.9
-    return SequenceMatcher(None, raw_left, raw_right).ratio()
+    ratio = SequenceMatcher(None, raw_left, raw_right).ratio()
+    return ratio if ratio >= 0.75 else 0.0
 
 
 def _serialize_match(match: TransactionMatch) -> TransactionMatchResponse:
