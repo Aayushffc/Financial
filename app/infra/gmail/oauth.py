@@ -1,6 +1,6 @@
 """Google OAuth 2.0 client for Gmail authorization, token exchange, refresh, and revocation."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -78,7 +78,7 @@ class GoogleOAuthClient:
         return self.client_id, self.client_secret
 
     @asynccontextmanager
-    async def _client(self) -> AsyncIterator[httpx.AsyncClient]:
+    async def _client(self) -> AsyncGenerator[httpx.AsyncClient]:
         if self._http_client is not None:
             yield self._http_client
             return

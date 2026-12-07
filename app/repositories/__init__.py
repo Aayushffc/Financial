@@ -1,13 +1,37 @@
 """Repository package exports."""
 
+from app.repositories.account_repository import FinancialAccountRepository
 from app.repositories.base import BaseRepository
+from app.repositories.credit_card_repository import CreditCardRepository
+from app.repositories.email_attachment_repository import EmailAttachmentRepository
+from app.repositories.email_sync_repository import EmailSyncRepository
 from app.repositories.financial_connection_repository import FinancialConnectionRepository
+from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.oauth_credential_repository import OAuthCredentialRepository
+from app.repositories.raw_financial_record_repository import RawFinancialRecordRepository
+from app.repositories.statement_repository import StatementRepository
+from app.repositories.transaction_match_repository import TransactionMatchRepository
+from app.repositories.transaction_repository import (
+    TransactionRepository,
+    TransactionSourceRepository,
+)
+from app.repositories.transfer_repository import TransferRepository
 from app.repositories.user_repository import UserRepository
 
 __all__ = [
     "BaseRepository",
+    "CreditCardRepository",
+    "EmailAttachmentRepository",
+    "EmailSyncRepository",
+    "FinancialAccountRepository",
     "FinancialConnectionRepository",
+    "IngestionJobRepository",
     "OAuthCredentialRepository",
+    "RawFinancialRecordRepository",
+    "StatementRepository",
+    "TransactionMatchRepository",
+    "TransactionRepository",
+    "TransactionSourceRepository",
+    "TransferRepository",
     "UserRepository",
 ]

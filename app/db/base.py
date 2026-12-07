@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from enum import Enum
 
 from sqlalchemy import DateTime, MetaData, Uuid, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -13,6 +14,11 @@ NAMING_CONVENTION: dict[str, str] = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
     "pk": "pk_%(table_name)s",
 }
+
+
+def enum_values(enum_cls: type[Enum]) -> list[str]:
+    """Return lowercase string values for SQLAlchemy Enum ``values_callable``."""
+    return [str(member.value) for member in enum_cls]
 
 
 class Base(DeclarativeBase):

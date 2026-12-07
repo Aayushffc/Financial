@@ -93,7 +93,7 @@ Shared container for bank accounts, cash wallets, digital wallets, and credit ca
 | Column | Type | Constraints / Notes |
 | --- | --- | --- |
 | `id` | `UUID` | PK |
-| `user_id` | `UUID` | FK → `users.id`, indexed |
+| `user_id` | `UUID` | FK → `users.id`, indexed; `UNIQUE (id, user_id)` for composite FKs |
 | `name` | `VARCHAR(120)` | e.g., `"HDFC Savings"`, `"Cash Wallet"`, `"Axis Ace"` |
 | `account_type` | `ENUM` | `bank` \| `cash` \| `credit_card` \| `wallet` |
 | `institution` | `VARCHAR(120)` | Nullable (bank/issuer name) |
@@ -106,43 +106,42 @@ Shared container for bank accounts, cash wallets, digital wallets, and credit ca
 
 ### 3.3 `credit_cards` (`app/models/credit_card.py`)
 
-Card-specific billing cycle and limit configuration (1:1 with `financial_accounts` where `account_type = 'credit_card'`).
-
-| Column | Type | Constraints / Notes |
-| --- | --- | --- |
-| `id` | `UUID` | PK |
-| `account_id` | `UUID` | FK → `financial_accounts.id`, **unique**, not null |
-| `card_network` | `VARCHAR(32)` | `visa` \| `mastercard` \| `rupay` \| `amex` \| `other` |
-| `last_four_digits` | `VARCHAR(4)` | Indexed for matching card alert emails |
-| `credit_limit` | `NUMERIC(14, 2)` | Not null |
-| `statement_day` | `SMALLINT` | Day of month (`1..28/31`) when statement generates |
-| `payment_due_day` | `SMALLINT` | Day of month (`1..28/31`) or offset from statement |
-| `grace_period_days` | `SMALLINT` | Optional days after statement date to due date |
-| `reward_summary` | `VARCHAR(255)` | Nullable notes on cashback/points rules |
-| `created_at` / `updated_at` | `TIMESTAMPTZ` | `TimestampMixin` |
-
-### 3.4 `transactions` (`app/models/transaction.py`)
-The **canonical** financial ledger entry used for balances, budgets, habits, and advisor queries.
+Card-specific billing cycle and limit configuration (1:1 with `financial_accounts` where `account_type = 'credit_card'`). Never stores full PAN or CVV.
 
 | Column | Type | Constraints / Notes |
 | --- | --- | --- |
 | `id` | `UUID` | PK |
 | `user_id` | `UUID` | FK → `users.id`, indexed |
-| `account_id` | `UUID` | FK → `financial_accounts.id`, indexed |
+| `account_id` | `UUID` | Composite FK `(account_id, user_id) → financial_accounts(id, user_id)`, **unique**, not null |
+| `card_network` | `ENUM` | `visa` \| `mastercard` \| `rupay` \| `amex` \| `diners` \| `other` |
+| `last_four_digits` | `VARCHAR(4)` | Indexed, `CHECK (last_four_digits ~ '^[0-9]{4}$')` |
+| `credit_limit` | `NUMERIC(14, 2)` | Not null, `CHECK (credit_limit > 0)` |
+| `statement_day` | `SMALLINT` | `CHECK (statement_day BETWEEN 1 AND 31)` |
+| `payment_due_day` | `SMALLINT` | `CHECK (payment_due_day BETWEEN 1 AND 31)` |
+| `grace_period_days` | `SMALLINT` | Nullable (`CHECK (grace_period_days >= 0)`) |
+| `is_active` | `BOOLEAN` | Not null, default `true` |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `TimestampMixin` |
+
+### 3.4 `transactions` (`app/models/transaction.py`)
+The **canonical** financial ledger entry used for balances, budgets, habits, and advisor queries. Links to `financial_accounts` via single `account_id` (card details resolve through 1:1 `FinancialAccount → CreditCard`).
+
+| Column | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | PK; `UNIQUE (id, user_id)` for composite FKs |
+| `user_id` | `UUID` | FK → `users.id`, indexed |
+| `account_id` | `UUID` | Composite FK `(account_id, user_id) → financial_accounts(id, user_id)` (`RESTRICT`), indexed |
 | `direction` | `ENUM` | `debit` \| `credit` |
 | `kind` | `ENUM` | `expense` \| `income` \| `transfer` \| `card_payment` \| `refund` |
-| `amount` | `NUMERIC(14, 2)` | Always positive (`> 0`); sign comes from `direction` |
+| `amount` | `NUMERIC(14, 2)` | Not null, `CHECK (amount > 0)`; sign comes from `direction` |
 | `currency` | `VARCHAR(3)` | Not null, default `"INR"` |
-| `occurred_at` | `TIMESTAMPTZ` | Not null, indexed |
+| `occurred_at` | `TIMESTAMPTZ` | Not null, indexed (`(user_id, occurred_at)`, `(account_id, occurred_at)`) |
 | `merchant_name` | `VARCHAR(160)` | Normalized merchant/counterparty |
 | `description` | `TEXT` | Clean human-readable description (e.g., `"Fries"`) |
 | `category` | `VARCHAR(64)` | e.g., `"Food & Dining"`, `"Groceries"`, `"Utilities"` |
 | `subcategory` | `VARCHAR(64)` | Nullable (e.g., `"Dinner"`, `"Snacks"`, `"Coffee"`) |
 | `meal_context` | `ENUM` | Nullable: `breakfast` \| `lunch` \| `snack` \| `dinner` \| `late_night` |
-| `payment_method` | `ENUM` | `cash` \| `upi` \| `credit_card` \| `debit_card` \| `net_banking` \| `auto_debit` |
+| `payment_method` | `ENUM` | `cash` \| `upi` \| `credit_card` \| `debit_card` \| `net_banking` \| `auto_debit` \| `bank_transfer` |
 | `status` | `ENUM` | `pending` \| `posted` \| `reconciled` |
-| `statement_id` | `UUID` | Nullable FK → `statements.id` (set when reconciled to statement) |
-| `scheduled_spend_id` | `UUID` | Nullable FK → `scheduled_spends.id` |
 | `notes` | `TEXT` | Nullable user notes |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | `TimestampMixin` |
 
@@ -156,19 +155,19 @@ Immutable provenance record for every input channel (Gmail alert, statement line
 | --- | --- | --- |
 | `id` | `UUID` | PK |
 | `user_id` | `UUID` | FK → `users.id`, indexed |
-| `canonical_transaction_id` | `UUID` | Nullable FK → `transactions.id`, indexed |
-| `source_type` | `ENUM` | `gmail_alert` \| `statement_line` \| `manual_nl` \| `manual_form` \| `csv_import` |
-| `external_ref` | `VARCHAR(255)` | Unique per `(user_id, source_type, external_ref)` when non-null (e.g., Gmail message ID + index, or statement line hash) for idempotent ingestion |
-| `email_sync_id` | `UUID` | Nullable FK → `email_syncs.id` |
-| `statement_id` | `UUID` | Nullable FK → `statements.id` |
-| `raw_text` | `TEXT` | Original message snippet, NL prompt (`"500 on fries"`), or statement row |
-| `parsed_payload` | `JSONB` | Structured parser output before normalization |
+| `transaction_id` | `UUID` | Not null; composite FK `(transaction_id, user_id) → transactions(id, user_id)` (`CASCADE`), indexed |
+| `raw_financial_record_id` | `UUID` | Nullable; composite FK `(raw_financial_record_id, user_id) → raw_financial_records(id, user_id)` (`SET NULL`), indexed |
+| `source_type` | `ENUM` | `gmail_email` \| `bank_statement_line` \| `card_statement_line` \| `manual_nl` \| `manual_form` \| `csv_import` |
+| `external_ref` | `VARCHAR(255)` | Not null; `UNIQUE (user_id, source_type, external_ref)` for idempotent normalization |
+| `is_primary` | `BOOLEAN` | Not null, default `false` |
+| `raw_text` | `TEXT` | Nullable (masked snippet or user NL input `"500 on fries"`) |
 | `extracted_amount` | `NUMERIC(14, 2)` | Nullable |
 | `extracted_currency` | `VARCHAR(3)` | Nullable |
 | `extracted_at` | `TIMESTAMPTZ` | Timestamp extracted from email/statement/message |
 | `extracted_payment_method` | `VARCHAR(32)` | Nullable |
 | `extracted_account_hint` | `VARCHAR(64)` | e.g., last 4 digits or UPI handle |
-| `confidence` | `NUMERIC(4, 3)` | Parser confidence (`0.000..1.000`) |
+| `reference_number` | `VARCHAR(64)` | Nullable (UPI Ref / UTR / RRN), indexed with `user_id` |
+| `confidence` | `NUMERIC(4, 3)` | Nullable (`CHECK (confidence >= 0 AND confidence <= 1)`) |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | `TimestampMixin` |
 
 ### 3.6 `transaction_matches` (`app/models/transaction_match.py`)

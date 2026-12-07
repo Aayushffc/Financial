@@ -86,6 +86,14 @@ class Settings(BaseSettings):
     GMAIL_CLIENT_SECRET: str | None = None
     GMAIL_REDIRECT_URI: str = "http://127.0.0.1:8000/api/v1/integrations/gmail/callback"
     GMAIL_SCOPES: str = "https://www.googleapis.com/auth/gmail.readonly"
+    GMAIL_INITIAL_SYNC_LOOKBACK_DAYS: int = 365
+    RAW_RECORD_RETENTION_DAYS: int = 365
+    GMAIL_FINANCIAL_QUERY_GROUPS: list[str] = [
+        "{debited credited transaction UPI}",
+        "{statement bill payment due}",
+        "{salary credited refund received}",
+        "{purchase order invoice receipt}",
+    ]
 
     # AI Agent / LLM Providers
     LLM_PROVIDER: str = "groq"

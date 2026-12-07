@@ -1,6 +1,9 @@
 """Async Gmail REST API client."""
 
-from collections.abc import AsyncIterator
+import asyncio
+import base64
+import binascii
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +13,13 @@ import httpx
 from app.core.exceptions import ExternalServiceError, UnauthorizedError
 
 GMAIL_API_BASE_URL = "https://gmail.googleapis.com/gmail/v1"
+
+
+class GmailHistoryExpiredError(ExternalServiceError):
+    """Raised when a Gmail historyId cursor is too old and requires full list sync."""
+
+    status_code = 410
+    error_code = "gmail_history_expired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +45,7 @@ class GmailClient:
         self._timeout_seconds = timeout_seconds
 
     @asynccontextmanager
-    async def _client(self) -> AsyncIterator[httpx.AsyncClient]:
+    async def _client(self) -> AsyncGenerator[httpx.AsyncClient]:
         if self._http_client is not None:
             yield self._http_client
             return
@@ -87,6 +97,64 @@ class GmailClient:
         next_page = data.get("nextPageToken")
         return ids, next_page if isinstance(next_page, str) else None
 
+    async def list_history_message_ids(
+        self,
+        access_token: str,
+        *,
+        start_history_id: str,
+        max_results: int = 100,
+        page_token: str | None = None,
+    ) -> tuple[list[str], str | None, str | None]:
+        """List message IDs added since ``start_history_id``.
+
+        Returns ``(message_ids, next_page_token, latest_history_id)``.
+        Raises :class:`GmailHistoryExpiredError` if Gmail returns HTTP 404.
+        """
+        params: dict[str, str | int] = {
+            "startHistoryId": start_history_id,
+            "historyTypes": "messageAdded",
+            "maxResults": max_results,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+
+        try:
+            data = await self._request_json(
+                "GET",
+                "/users/me/history",
+                access_token=access_token,
+                params=params,
+            )
+        except ExternalServiceError as exc:
+            if isinstance(exc.details, dict) and exc.details.get("status_code") == 404:
+                raise GmailHistoryExpiredError(
+                    "Gmail history cursor expired; full list sync required."
+                ) from exc
+            raise
+
+        seen: set[str] = set()
+        ids: list[str] = []
+        for record in data.get("history") or []:
+            if not isinstance(record, dict):
+                continue
+            for added in record.get("messagesAdded") or []:
+                if not isinstance(added, dict):
+                    continue
+                msg = added.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("id"), str):
+                    msg_id = msg["id"]
+                    if msg_id not in seen:
+                        seen.add(msg_id)
+                        ids.append(msg_id)
+
+        next_page = data.get("nextPageToken")
+        latest_history_id = data.get("historyId")
+        return (
+            ids,
+            next_page if isinstance(next_page, str) else None,
+            str(latest_history_id) if latest_history_id is not None else None,
+        )
+
     async def get_message(
         self,
         access_token: str,
@@ -101,6 +169,54 @@ class GmailClient:
             access_token=access_token,
             params={"format": fmt},
         )
+
+    async def get_attachment(
+        self,
+        access_token: str,
+        message_id: str,
+        attachment_id: str,
+    ) -> bytes:
+        """Fetch and decode a Gmail message attachment into raw bytes without disk writes."""
+        data = await self._request_json(
+            "GET",
+            f"/users/me/messages/{message_id}/attachments/{attachment_id}",
+            access_token=access_token,
+        )
+        encoded = data.get("data")
+        if not isinstance(encoded, str) or not encoded:
+            raise ExternalServiceError(
+                "Gmail attachment response missing data payload.",
+                details={"message_id": message_id, "attachment_id": attachment_id},
+            )
+
+        padded = encoded + "=" * (-len(encoded) % 4)
+        try:
+            return base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ExternalServiceError(
+                "Gmail attachment data could not be base64url decoded.",
+                details={"message_id": message_id, "attachment_id": attachment_id},
+            ) from exc
+
+    async def get_messages_batch(
+        self,
+        access_token: str,
+        message_ids: Sequence[str],
+        *,
+        concurrency: int = 5,
+        fmt: str = "full",
+    ) -> list[dict[str, Any]]:
+        """Fetch multiple Gmail messages with bounded concurrency."""
+        if not message_ids:
+            return []
+
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+
+        async def _fetch(msg_id: str) -> dict[str, Any]:
+            async with semaphore:
+                return await self.get_message(access_token, msg_id, fmt=fmt)
+
+        return list(await asyncio.gather(*(_fetch(msg_id) for msg_id in message_ids)))
 
     async def _request_json(
         self,

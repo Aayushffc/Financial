@@ -27,8 +27,14 @@ def test_free_port_kills_detected_pids(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
     states = iter([{1111, 2222}, set()])
 
-    monkeypatch.setattr("app.cli._find_listening_pids", lambda _port: next(states))
-    monkeypatch.setattr("app.cli._terminate_pid", lambda pid: calls.append(pid))
+    def _fake_find_pids(_port: int) -> set[int]:
+        return next(states)
+
+    def _fake_terminate(pid: int) -> None:
+        calls.append(pid)
+
+    monkeypatch.setattr("app.cli._find_listening_pids", _fake_find_pids)
+    monkeypatch.setattr("app.cli._terminate_pid", _fake_terminate)
 
     killed = free_port(8000, timeout_s=0.2)
     assert killed == [1111, 2222]

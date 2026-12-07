@@ -18,10 +18,13 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, enum_values
 
 if TYPE_CHECKING:
+    from app.models.email_sync import EmailSync
+    from app.models.ingestion_job import IngestionJob
     from app.models.oauth_credential import OAuthCredential
+    from app.models.raw_financial_record import RawFinancialRecord
     from app.models.user import User
 
 
@@ -47,6 +50,11 @@ class FinancialConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "financial_connections"
     __table_args__ = (
         UniqueConstraint(
+            "id",
+            "user_id",
+            name="uq_financial_connections_id_user_id",
+        ),
+        UniqueConstraint(
             "user_id",
             "provider",
             "account_email",
@@ -65,7 +73,7 @@ class FinancialConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             ConnectionProvider,
             native_enum=False,
             length=32,
-            values_callable=lambda cls: [member.value for member in cls],
+            values_callable=enum_values,
         ),
         nullable=False,
     )
@@ -77,7 +85,7 @@ class FinancialConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             ConnectionStatus,
             native_enum=False,
             length=32,
-            values_callable=lambda cls: [member.value for member in cls],
+            values_callable=enum_values,
         ),
         nullable=False,
         default=ConnectionStatus.PENDING,
@@ -100,4 +108,20 @@ class FinancialConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="connection",
         uselist=False,
         cascade="all, delete-orphan",
+    )
+    email_sync: Mapped["EmailSync | None"] = relationship(
+        back_populates="connection",
+        uselist=False,
+        cascade="all, delete-orphan",
+        overlaps="user,financial_connections",
+    )
+    ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
+        back_populates="connection",
+        cascade="all, delete-orphan",
+        overlaps="user,financial_connections",
+    )
+    raw_records: Mapped[list["RawFinancialRecord"]] = relationship(
+        back_populates="connection",
+        cascade="all, delete-orphan",
+        overlaps="user,financial_connections",
     )

@@ -99,7 +99,7 @@ def verify_oauth_state(
 
     try:
         decoded = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise ValueError("Corrupted OAuth state payload.") from exc
 
     if not isinstance(decoded, dict):
