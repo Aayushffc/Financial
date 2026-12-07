@@ -10,7 +10,14 @@ from app.models.transaction_match import MatchStatus
 from app.schemas.transaction_match import (
     CandidateMatchEvaluateRequest,
     CandidateMatchEvaluateResponse,
+    DuplicateScanRequest,
+    DuplicateScanResponse,
     MatchDecisionRequest,
+    MatchReviewQueueResponse,
+    PendingToSettledScanRequest,
+    PendingToSettledScanResponse,
+    RefundMatchRequest,
+    RefundMatchScanResponse,
     TransactionMatchCreate,
     TransactionMatchListResponse,
     TransactionMatchResponse,
@@ -54,6 +61,63 @@ async def list_matches(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get(
+    "/review-queue",
+    response_model=MatchReviewQueueResponse,
+    summary="List uncertain transaction matches awaiting human review",
+)
+async def get_match_review_queue(
+    current_user: CurrentUser,
+    service: TransactionMatchServiceDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> MatchReviewQueueResponse:
+    """Return suggested matches with side-by-side transaction snapshots for human review."""
+    return await service.get_review_queue(current_user, limit=limit, offset=offset)
+
+
+@router.post(
+    "/refunds/match",
+    response_model=RefundMatchScanResponse,
+    summary="Match refund credits back to original purchase expenses",
+)
+async def match_refunds(
+    payload: RefundMatchRequest,
+    current_user: CurrentUser,
+    service: TransactionMatchServiceDep,
+) -> RefundMatchScanResponse:
+    """Scan refund transactions and link them to matching original purchase transactions."""
+    return await service.match_refunds(current_user, payload)
+
+
+@router.post(
+    "/duplicates/scan",
+    response_model=DuplicateScanResponse,
+    summary="Detect cross-source duplicate transactions in the ledger",
+)
+async def detect_cross_source_duplicates(
+    payload: DuplicateScanRequest,
+    current_user: CurrentUser,
+    service: TransactionMatchServiceDep,
+) -> DuplicateScanResponse:
+    """Detect and optionally consolidate duplicates across distinct source channels."""
+    return await service.detect_cross_source_duplicates(current_user, payload)
+
+
+@router.post(
+    "/pending/match",
+    response_model=PendingToSettledScanResponse,
+    summary="Match pending transactions to settled posted entries",
+)
+async def match_pending_to_settled(
+    payload: PendingToSettledScanRequest,
+    current_user: CurrentUser,
+    service: TransactionMatchServiceDep,
+) -> PendingToSettledScanResponse:
+    """Reconcile pending authorizations or manual entries against posted transactions."""
+    return await service.match_pending_to_settled(current_user, payload)
 
 
 @router.post(
