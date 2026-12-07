@@ -439,6 +439,7 @@ class TransactionMatchService:
             match.reason = reason
 
         await self.match_repo.flush()
+        await self.match_repo.refresh(match, attribute_names=["updated_at"])
         return _serialize_match(match)
 
     async def reject_match(
@@ -464,6 +465,7 @@ class TransactionMatchService:
         if reason:
             match.reason = reason
         await self.match_repo.flush()
+        await self.match_repo.refresh(match, attribute_names=["updated_at"])
         return _serialize_match(match)
 
     async def list_matches(

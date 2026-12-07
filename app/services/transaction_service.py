@@ -384,6 +384,7 @@ class TransactionService:
                 setattr(tx, optional_str, cleaned)
 
         await self.tx_repo.flush()
+        await self.tx_repo.refresh(tx, attribute_names=["updated_at"])
         return _serialize_transaction(tx)
 
     async def delete_transaction(

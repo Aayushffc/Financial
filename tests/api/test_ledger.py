@@ -71,6 +71,10 @@ class _FakeAccountRepo:
     async def flush(self) -> None:
         return None
 
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
+
     def _find_card(self, account_id: uuid.UUID) -> CreditCard | None:
         for card in self.store.cards.values():
             if card.account_id == account_id:
@@ -144,6 +148,10 @@ class _FakeCardRepo:
     async def flush(self) -> None:
         return None
 
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
+
     async def get_by_id_for_user(
         self,
         card_id: uuid.UUID,
@@ -213,6 +221,10 @@ class _FakeTransactionRepo:
 
     async def flush(self) -> None:
         return None
+
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
 
     async def get_by_id_for_user(
         self,

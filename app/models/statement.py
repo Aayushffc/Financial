@@ -136,5 +136,5 @@ class Statement(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ingestion_job: Mapped["IngestionJob | None"] = relationship(overlaps="user,account,sources")
     sources: Mapped[list["TransactionSource"]] = relationship(
         back_populates="statement",
-        overlaps="user,account,ingestion_job",
+        overlaps="user,account,ingestion_job,sources",
     )

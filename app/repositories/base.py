@@ -1,6 +1,7 @@
 """Generic base repository providing common async SQLAlchemy CRUD helpers."""
 
 import uuid
+from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,3 +37,13 @@ class BaseRepository[ModelT: Base]:
     async def flush(self) -> None:
         """Flush pending session changes to the database."""
         await self.session.flush()
+
+    async def refresh(
+        self,
+        instance: ModelT,
+        *,
+        attribute_names: Sequence[str] | None = None,
+    ) -> ModelT:
+        """Reload attributes on an instance after flush/update."""
+        await self.session.refresh(instance, attribute_names=attribute_names)
+        return instance

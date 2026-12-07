@@ -179,5 +179,5 @@ class Transaction(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     sources: Mapped[list["TransactionSource"]] = relationship(
         back_populates="transaction",
         cascade="all, delete-orphan",
-        overlaps="user",
+        overlaps="user,sources",
     )

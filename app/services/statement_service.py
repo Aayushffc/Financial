@@ -268,6 +268,7 @@ class StatementService:
             )
 
         await self.statement_repo.flush()
+        await self.statement_repo.refresh(statement, attribute_names=["updated_at"])
         return _serialize_statement(statement)
 
     async def reconcile_statement(

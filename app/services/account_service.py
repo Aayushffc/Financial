@@ -148,6 +148,7 @@ class AccountService:
             account.is_active = updates["is_active"]
 
         await self.account_repo.flush()
+        await self.account_repo.refresh(account, attribute_names=["updated_at"])
         return _serialize_account(account, include_card=True)
 
     async def get_balance_summary(self, user: User) -> AccountBalanceSummaryResponse:

@@ -260,6 +260,7 @@ class CreditCardService:
             card.is_active = updates["is_active"]
 
         await self.card_repo.flush()
+        await self.card_repo.refresh(card, attribute_names=["updated_at"])
         return _serialize_card(card, include_account=True)
 
     async def get_cycle_summary(

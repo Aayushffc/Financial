@@ -467,6 +467,7 @@ class TransferService:
             )
 
         await self.transfer_repo.flush()
+        await self.transfer_repo.refresh(transfer, attribute_names=["updated_at"])
         return _serialize_transfer(transfer, from_account=from_account, to_account=to_account)
 
     async def list_transfers(

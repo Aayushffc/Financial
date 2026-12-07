@@ -133,12 +133,12 @@ class TransactionSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     user: Mapped["User"] = relationship(overlaps="sources,transaction,raw_record,statement")
     transaction: Mapped["Transaction"] = relationship(
         back_populates="sources",
-        overlaps="user,raw_record,statement",
+        overlaps="user,raw_record,statement,sources",
     )
     raw_record: Mapped["RawFinancialRecord | None"] = relationship(
         overlaps="user,transaction,sources,statement",
     )
     statement: Mapped["Statement | None"] = relationship(
         back_populates="sources",
-        overlaps="user,transaction,raw_record",
+        overlaps="user,transaction,raw_record,sources",
     )

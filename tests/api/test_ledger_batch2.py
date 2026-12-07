@@ -124,6 +124,10 @@ class _FakeStatementRepo:
     async def flush(self) -> None:
         return None
 
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
+
     async def get_by_id_for_user(
         self,
         statement_id: uuid.UUID,
@@ -323,6 +327,10 @@ class _FakeTransferRepo:
     async def flush(self) -> None:
         return None
 
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
+
     async def get_by_id_for_user(
         self,
         transfer_id: uuid.UUID,
@@ -390,6 +398,10 @@ class _FakeMatchRepo:
 
     async def flush(self) -> None:
         return None
+
+    async def refresh(self, instance: Any, *, attribute_names: Any = None) -> Any:
+        _ = attribute_names
+        return instance
 
     async def get_by_id_for_user(
         self,
