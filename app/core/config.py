@@ -61,8 +61,18 @@ class Settings(BaseSettings):
     API_V1_PREFIX: str = "/api/v1"
     HOST: str = "127.0.0.1"
     PORT: int = 8000
+    FRONTEND_URL: str = "http://127.0.0.1:3000"
+    CORS_ORIGINS: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
     LOG_LEVEL: str = "INFO"
     SECRET_KEY: str = "change-me-in-production"
+    TOKEN_ENCRYPTION_KEY: str | None = None
+
+    # Development Default User (until full auth is wired)
+    DEV_USER_EMAIL: str = "dev@finsight.local"
+    DEV_USER_NAME: str = "Dev User"
 
     # Database
     DATABASE_URL: str
@@ -74,7 +84,7 @@ class Settings(BaseSettings):
     # Gmail / Email Ingestion
     GMAIL_CLIENT_ID: str | None = None
     GMAIL_CLIENT_SECRET: str | None = None
-    GMAIL_REDIRECT_URI: str = "http://localhost:8000/api/v1/ingestion/gmail/callback"
+    GMAIL_REDIRECT_URI: str = "http://127.0.0.1:8000/api/v1/integrations/gmail/callback"
     GMAIL_SCOPES: str = "https://www.googleapis.com/auth/gmail.readonly"
 
     # AI Agent / LLM Providers
@@ -94,6 +104,7 @@ class Settings(BaseSettings):
     DEFAULT_CURRENCY: str = "INR"
 
     @field_validator(
+        "TOKEN_ENCRYPTION_KEY",
         "GMAIL_CLIENT_ID",
         "GMAIL_CLIENT_SECRET",
         "GROQ_API_KEY",
