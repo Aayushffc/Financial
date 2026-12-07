@@ -2,13 +2,37 @@
 
 from fastapi import APIRouter
 
+from app.api.v1.endpoints.accounts import router as accounts_router
+from app.api.v1.endpoints.credit_cards import router as credit_cards_router
 from app.api.v1.endpoints.health import router as health_router
+from app.api.v1.endpoints.ingestion import router as ingestion_router
 from app.api.v1.endpoints.integrations import router as integrations_router
+from app.api.v1.endpoints.transactions import router as transactions_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(health_router, tags=["health"])
 api_v1_router.include_router(
+    accounts_router,
+    prefix="/accounts",
+    tags=["accounts"],
+)
+api_v1_router.include_router(
+    credit_cards_router,
+    prefix="/credit-cards",
+    tags=["credit-cards"],
+)
+api_v1_router.include_router(
+    transactions_router,
+    prefix="/transactions",
+    tags=["transactions"],
+)
+api_v1_router.include_router(
     integrations_router,
     prefix="/integrations",
     tags=["integrations"],
+)
+api_v1_router.include_router(
+    ingestion_router,
+    prefix="/ingestion",
+    tags=["ingestion"],
 )
