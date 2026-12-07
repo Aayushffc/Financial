@@ -120,6 +120,7 @@ class TransactionUpdate(BaseModel):
     amount: Decimal | None = Field(default=None, gt=Decimal("0"), max_digits=14, decimal_places=2)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
     occurred_at: datetime | None = None
+    merchant_id: uuid.UUID | None = None
     merchant_name: str | None = Field(default=None, max_length=160)
     description: str | None = None
     category: str | None = Field(default=None, max_length=64)
@@ -150,6 +151,7 @@ class TransactionResponse(BaseModel):
     amount: Decimal
     currency: str
     occurred_at: datetime
+    merchant_id: uuid.UUID | None = None
     merchant_name: str | None = None
     description: str
     category: str | None = None

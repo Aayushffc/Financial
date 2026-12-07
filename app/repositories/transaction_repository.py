@@ -4,7 +4,9 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
 from app.models.transaction import (
@@ -114,6 +116,28 @@ class TransactionRepository(BaseRepository[Transaction]):
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def delete_by_id_direct(
+        self,
+        transaction_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> None:
+        """Delete a Transaction row directly via SQL without ORM orphan cascades."""
+        existing = await self.get_by_id_for_user(
+            transaction_id,
+            user_id,
+            include_sources=False,
+            include_account=False,
+        )
+        if existing is not None:
+            self.session.expunge(existing)
+        await self.session.execute(
+            sa_delete(Transaction).where(
+                Transaction.id == transaction_id,
+                Transaction.user_id == user_id,
+            )
+        )
+        await self.session.flush()
+
 
 class TransactionSourceRepository(BaseRepository[TransactionSource]):
     """Data-access methods for ``transaction_sources``."""
@@ -152,3 +176,23 @@ class TransactionSourceRepository(BaseRepository[TransactionSource]):
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def reparent_sources(
+        self,
+        user_id: uuid.UUID,
+        *,
+        from_transaction_id: uuid.UUID,
+        to_transaction_id: uuid.UUID,
+    ) -> None:
+        """Move all provenance sources from one transaction to another via SQL update."""
+        stmt = (
+            sa_update(TransactionSource)
+            .where(
+                TransactionSource.user_id == user_id,
+                TransactionSource.transaction_id == from_transaction_id,
+            )
+            .values(transaction_id=to_transaction_id, is_primary=False)
+            .execution_options(synchronize_session="fetch")
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()

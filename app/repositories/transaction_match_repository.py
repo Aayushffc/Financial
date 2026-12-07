@@ -2,7 +2,7 @@
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -54,6 +54,29 @@ class TransactionMatchRepository(BaseRepository[TransactionMatch]):
             TransactionMatch.transaction_id == transaction_id,
             TransactionMatch.source_type == source_type,
             TransactionMatch.external_ref == external_ref,
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def exists_transaction_pair(
+        self,
+        user_id: uuid.UUID,
+        tx_a_id: uuid.UUID,
+        tx_b_id: uuid.UUID,
+    ) -> TransactionMatch | None:
+        """Return any existing match linking ``tx_a_id`` and ``tx_b_id`` in either order."""
+        stmt = select(TransactionMatch).where(
+            TransactionMatch.user_id == user_id,
+            or_(
+                and_(
+                    TransactionMatch.transaction_id == tx_a_id,
+                    TransactionMatch.matched_transaction_id == tx_b_id,
+                ),
+                and_(
+                    TransactionMatch.transaction_id == tx_b_id,
+                    TransactionMatch.matched_transaction_id == tx_a_id,
+                ),
+            ),
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
