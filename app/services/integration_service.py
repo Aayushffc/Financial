@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError, UnauthorizedError
 from app.core.security import (
+    create_access_token,
     create_oauth_state,
     decrypt_secret,
     encrypt_secret,
@@ -31,7 +32,9 @@ from app.repositories import (
     OAuthCredentialRepository,
     UserRepository,
 )
+from app.schemas.auth import AuthTokenResponse
 from app.schemas.integration import GmailConnectResponse
+from app.services.auth_service import serialize_user_profile
 
 TOKEN_REFRESH_BUFFER = timedelta(seconds=60)
 
@@ -106,45 +109,39 @@ class IntegrationService:
             state=state,
         )
 
-    async def handle_gmail_callback(
+    def start_google_login(
         self,
         *,
-        code: str | None,
-        state: str | None,
-        error: str | None = None,
-    ) -> tuple[FinancialConnection, str | None]:
-        """Validate callback state, exchange code for tokens, and persist the connection."""
-        if error:
-            raise BadRequestError(
-                f"Google OAuth authorization was denied or failed: {error}.",
-                details={"oauth_error": error},
-            )
-        if not code or not state:
-            raise BadRequestError("Missing required OAuth 'code' or 'state' query parameter.")
+        login_hint: str | None = None,
+        next_url: str | None = None,
+    ) -> GmailConnectResponse:
+        """Generate a Google OAuth URL for unified Sign-In + Gmail connection."""
+        safe_next_url = self.validate_next_url(next_url)
+        state_payload: dict[str, str] = {
+            "mode": "google_login",
+            "provider": ConnectionProvider.GMAIL.value,
+        }
+        if safe_next_url is not None:
+            state_payload["next_url"] = safe_next_url
 
-        try:
-            state_payload = verify_oauth_state(state)
-        except ValueError as exc:
-            raise BadRequestError(str(exc)) from exc
-
-        if state_payload.get("provider") != ConnectionProvider.GMAIL.value:
-            raise BadRequestError("OAuth state provider mismatch.")
-
-        raw_next_url = state_payload.get("next_url")
-        next_url = (
-            self.validate_next_url(raw_next_url) if isinstance(raw_next_url, str) else None
+        state = create_oauth_state(state_payload)
+        authorization_url = self.oauth_client.build_authorization_url(
+            state=state,
+            login_hint=login_hint,
+        )
+        return GmailConnectResponse(
+            provider=ConnectionProvider.GMAIL,
+            authorization_url=authorization_url,
+            state=state,
         )
 
-        raw_user_id = state_payload.get("user_id")
-        try:
-            user_id = uuid.UUID(str(raw_user_id))
-        except ValueError as exc:
-            raise BadRequestError("OAuth state contains an invalid user_id.") from exc
-
-        user = await self.user_repo.get_by_id(user_id)
-        if user is None or not user.is_active:
-            raise UnauthorizedError("FinSight user for this OAuth flow was not found or inactive.")
-
+    async def _persist_gmail_connection(
+        self,
+        *,
+        user: User,
+        code: str,
+    ) -> FinancialConnection:
+        """Exchange Google code, verify Gmail profile, and save encrypted credentials."""
         tokens = await self.oauth_client.exchange_code(code)
         profile = await self.gmail_client.get_profile(tokens.access_token)
 
@@ -197,7 +194,132 @@ class IntegrationService:
             include_credential=True,
         )
         assert loaded is not None
-        return loaded, next_url
+        return loaded
+
+    async def handle_gmail_callback(
+        self,
+        *,
+        code: str | None,
+        state: str | None,
+        error: str | None = None,
+    ) -> tuple[FinancialConnection, str | None]:
+        """Validate callback state, exchange code for tokens, and persist the connection."""
+        connection, next_url, _ = await self.handle_oauth_callback(
+            code=code,
+            state=state,
+            error=error,
+        )
+        return connection, next_url
+
+    async def handle_oauth_callback(
+        self,
+        *,
+        code: str | None,
+        state: str | None,
+        error: str | None = None,
+    ) -> tuple[FinancialConnection, str | None, AuthTokenResponse | None]:
+        """Handle both connected-user Gmail OAuth and Sign-In with Google flows."""
+        if error:
+            raise BadRequestError(
+                f"Google OAuth authorization was denied or failed: {error}.",
+                details={"oauth_error": error},
+            )
+        if not code or not state:
+            raise BadRequestError("Missing required OAuth 'code' or 'state' query parameter.")
+
+        try:
+            state_payload = verify_oauth_state(state)
+        except ValueError as exc:
+            raise BadRequestError(str(exc)) from exc
+
+        if state_payload.get("provider") != ConnectionProvider.GMAIL.value:
+            raise BadRequestError("OAuth state provider mismatch.")
+
+        raw_next_url = state_payload.get("next_url")
+        next_url = (
+            self.validate_next_url(raw_next_url) if isinstance(raw_next_url, str) else None
+        )
+
+        if state_payload.get("mode") == "google_login":
+            tokens = await self.oauth_client.exchange_code(code)
+            profile = await self.gmail_client.get_profile(tokens.access_token)
+            display_name = profile.email_address.split("@", 1)[0].replace(".", " ").title()
+            user, _ = await self.user_repo.get_or_create_dev_user(
+                email=profile.email_address,
+                full_name=display_name,
+                default_currency=settings.DEFAULT_CURRENCY,
+                timezone=settings.DEFAULT_TIMEZONE,
+            )
+            if not user.is_active:
+                raise UnauthorizedError("User account is inactive.")
+
+            granted_scopes = (
+                tokens.scope.split() if tokens.scope else list(self.oauth_client.scopes)
+            )
+            now = datetime.now(UTC)
+            expires_at = tokens.compute_expires_at(now=now)
+            connection = await self.connection_repo.get_by_user_provider_email(
+                user_id=user.id,
+                provider=ConnectionProvider.GMAIL,
+                account_email=profile.email_address,
+            )
+            if connection is None:
+                connection = await self.connection_repo.create_connection(
+                    user_id=user.id,
+                    provider=ConnectionProvider.GMAIL,
+                    account_email=profile.email_address,
+                    external_account_id=profile.email_address,
+                    display_name=profile.email_address,
+                    status=ConnectionStatus.ACTIVE,
+                    scopes=granted_scopes,
+                )
+                connection.sync_cursor = profile.history_id
+            else:
+                connection.status = ConnectionStatus.ACTIVE
+                connection.scopes = granted_scopes
+                connection.last_error = None
+                await self.connection_repo.flush()
+
+            await self.credential_repo.upsert_for_connection(
+                connection_id=connection.id,
+                encrypted_access_token=encrypt_secret(tokens.access_token),
+                encrypted_refresh_token=(
+                    encrypt_secret(tokens.refresh_token) if tokens.refresh_token else None
+                ),
+                token_type=tokens.token_type,
+                expires_at=expires_at,
+                scope=tokens.scope,
+                last_refreshed_at=now,
+            )
+            await self.session.commit()
+            await self.session.refresh(user)
+            loaded = await self.connection_repo.get_by_id_for_user(
+                connection.id,
+                user.id,
+                include_credential=True,
+            )
+            assert loaded is not None
+            jwt_token, expires_in = create_access_token(user_id=user.id, email=user.email)
+            auth_response = AuthTokenResponse(
+                access_token=jwt_token,
+                expires_in_seconds=expires_in,
+                user=serialize_user_profile(user),
+                connection_id=loaded.id,
+            )
+            return loaded, next_url, auth_response
+
+        raw_user_id = state_payload.get("user_id")
+        try:
+            user_id = uuid.UUID(str(raw_user_id))
+        except ValueError as exc:
+            raise BadRequestError("OAuth state contains an invalid user_id.") from exc
+
+        existing_user = await self.user_repo.get_by_id(user_id)
+        if existing_user is None or not existing_user.is_active:
+            raise UnauthorizedError("FinSight user for this OAuth flow was not found or inactive.")
+
+        loaded = await self._persist_gmail_connection(user=existing_user, code=code)
+        return loaded, next_url, None
 
     async def list_connections(
         self,

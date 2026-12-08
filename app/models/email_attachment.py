@@ -66,7 +66,7 @@ class EmailAttachment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    gmail_attachment_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    gmail_attachment_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
     file_size: Mapped[int] = mapped_column(
@@ -83,7 +83,7 @@ class EmailAttachment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=False,
         server_default=text("false"),
     )
-    password_hint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
     processing_status: Mapped[AttachmentProcessingStatus] = mapped_column(
         Enum(
             AttachmentProcessingStatus,

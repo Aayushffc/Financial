@@ -207,6 +207,7 @@ class EmailSyncService:
             not full_sync
             and query is None
             and active_checkpoint is None
+            and sync_state.initial_sync_completed_at is not None
             and (sync_state.last_history_id or connection.sync_cursor) is not None
         )
 
@@ -373,17 +374,27 @@ class EmailSyncService:
                 cursor_after=highest_history,
                 partial=failed_count > 0,
             )
+            for record in persisted:
+                await self.record_repo.refresh(record, attribute_names=["updated_at"])
             await self.session.commit()
         except Exception as exc:
+            await self.session.rollback()
             error_code = exc.error_code if isinstance(exc, AppError) else "sync_error"
             error_details = exc.details if isinstance(exc, AppError) else None
-            await self.job_repo.mark_failed(
-                job,
-                error_code=error_code,
-                error_message=str(exc),
-                error_details=error_details if isinstance(error_details, dict) else None,
+            failed_job = await self.job_repo.get_by_id_for_user(job.id, user.id)
+            if failed_job is not None:
+                await self.job_repo.mark_failed(
+                    failed_job,
+                    error_code=error_code,
+                    error_message=str(exc),
+                    error_details=error_details if isinstance(error_details, dict) else None,
+                )
+            refreshed_conn = await self.integration_service.connection_repo.get_by_id_for_user(
+                connection.id,
+                user.id,
             )
-            connection.last_error = str(exc)
+            if refreshed_conn is not None:
+                refreshed_conn.last_error = str(exc)
             await self.session.commit()
             raise
 

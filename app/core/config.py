@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     SECRET_KEY: str = "change-me-in-production"
     TOKEN_ENCRYPTION_KEY: str | None = None
+    JWT_EXPIRE_MINUTES: int = 10080
+    ALLOW_DEV_USER_FALLBACK: bool = True
 
     # Development Default User (until full auth is wired)
     DEV_USER_EMAIL: str = "dev@finsight.local"

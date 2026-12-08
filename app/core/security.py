@@ -6,8 +6,10 @@ import hmac
 import json
 import secrets
 import time
+import uuid
 from typing import Any
 
+import jwt
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import settings
@@ -109,4 +111,89 @@ def verify_oauth_state(
     if not isinstance(exp, int) or exp < int(time.time()):
         raise ValueError("OAuth state token has expired.")
 
+    return decoded
+
+
+def hash_password(password: str) -> str:
+    """Hash a user password using scrypt with a per-password 16-byte random salt."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    return f"scrypt${_b64url_encode(salt)}${_b64url_encode(derived)}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored scrypt hash in constant time."""
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt = _b64url_decode(parts[1])
+        expected = _b64url_decode(parts[2])
+    except ValueError:
+        return False
+    candidate = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(candidate, expected)
+
+
+def _derive_jwt_key(signing_key: str | None = None) -> bytes:
+    """Derive a 32-byte domain-separated HMAC-SHA256 key satisfying RFC 7518."""
+    secret = signing_key or settings.SECRET_KEY
+    return hashlib.sha256(f"finsight-jwt:{secret}".encode()).digest()
+
+
+def create_access_token(
+    *,
+    user_id: uuid.UUID,
+    email: str,
+    expires_minutes: int | None = None,
+    signing_key: str | None = None,
+) -> tuple[str, int]:
+    """Create a signed HS256 JWT access token and return ``(token, expires_in_seconds)``."""
+    ttl_minutes = expires_minutes if expires_minutes is not None else settings.JWT_EXPIRE_MINUTES
+    expires_in = max(60, ttl_minutes * 60)
+    now = int(time.time())
+    payload: dict[str, Any] = {
+        "sub": str(user_id),
+        "email": email.strip().lower(),
+        "iat": now,
+        "exp": now + expires_in,
+        "type": "access",
+    }
+    token = jwt.encode(payload, _derive_jwt_key(signing_key), algorithm="HS256")
+    return token, expires_in
+
+
+def verify_access_token(
+    token: str,
+    *,
+    signing_key: str | None = None,
+) -> dict[str, Any]:
+    """Decode and validate a signed FinSight JWT access token."""
+    try:
+        decoded = jwt.decode(
+            token,
+            _derive_jwt_key(signing_key),
+            algorithms=["HS256"],
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise ValueError("Access token has expired.") from exc
+    except jwt.InvalidTokenError as exc:
+        raise ValueError("Invalid access token.") from exc
+
+    if not isinstance(decoded, dict) or decoded.get("type") != "access" or "sub" not in decoded:
+        raise ValueError("Invalid access token payload.")
     return decoded

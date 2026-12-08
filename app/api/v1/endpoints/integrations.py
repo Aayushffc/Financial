@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from app.api.dependencies import CurrentUser, DbSession
 from app.core.exceptions import AppError
 from app.models.financial_connection import ConnectionProvider
+from app.schemas.auth import AuthTokenResponse
 from app.schemas.integration import (
     ConnectionListResponse,
     DisconnectResponse,
@@ -74,7 +75,7 @@ async def connect_gmail(
 
 @router.get(
     "/gmail/callback",
-    response_model=FinancialConnectionResponse,
+    response_model=None,
     responses={307: {"description": "Redirect back to frontend after OAuth callback"}},
     summary="Handle Google OAuth callback",
 )
@@ -83,10 +84,10 @@ async def gmail_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
-) -> FinancialConnectionResponse | RedirectResponse:
-    """Exchange Google authorization code for encrypted tokens and save connection."""
+) -> FinancialConnectionResponse | AuthTokenResponse | RedirectResponse:
+    """Exchange Google authorization code for encrypted tokens (and JWT on google_login)."""
     try:
-        connection, next_url = await service.handle_gmail_callback(
+        connection, next_url, auth_token = await service.handle_oauth_callback(
             code=code,
             state=state,
             error=error,
@@ -98,6 +99,19 @@ async def gmail_callback(
             params = urlencode({"gmail_error": exc.message})
             return RedirectResponse(url=f"{fallback_next}{sep}{params}")
         raise
+
+    if auth_token is not None:
+        if next_url:
+            frag = urlencode(
+                {
+                    "token": auth_token.access_token,
+                    "email": auth_token.user.email,
+                    "connection_id": str(connection.id),
+                    "gmail_connected": "1",
+                }
+            )
+            return RedirectResponse(url=f"{next_url}#{frag}")
+        return auth_token
 
     if next_url:
         sep = "&" if "?" in next_url else "?"

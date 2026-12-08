@@ -52,6 +52,9 @@ class _FakeSession:
     async def commit(self) -> None:
         return None
 
+    async def rollback(self) -> None:
+        return None
+
     async def flush(self) -> None:
         return None
 
@@ -298,6 +301,7 @@ class _FakeJobRepo:
 class _FakeRecordRepo:
     def __init__(self) -> None:
         self.rows: dict[uuid.UUID, RawFinancialRecord] = {}
+        self.refreshed: list[RawFinancialRecord] = []
 
     async def add(self, instance: RawFinancialRecord) -> RawFinancialRecord:
         now = datetime.now(UTC)
@@ -316,6 +320,16 @@ class _FakeRecordRepo:
             if getattr(att, "updated_at", None) is None:
                 att.updated_at = now
         self.rows[instance.id] = instance
+        return instance
+
+    async def refresh(
+        self,
+        instance: RawFinancialRecord,
+        *,
+        attribute_names: Sequence[str] | None = None,
+    ) -> RawFinancialRecord:
+        _ = attribute_names
+        self.refreshed.append(instance)
         return instance
 
     async def get_by_id_for_user(
@@ -716,5 +730,144 @@ async def test_phase2_sync_job_checkpoint_retry_and_attachment_persistence() -> 
                 )
                 assert recs_res.status_code == 200
                 assert recs_res.json()["total"] == 2
+        finally:
+            app.dependency_overrides.clear()
+
+
+
+@pytest.mark.api
+async def test_initial_sync_runs_full_list_even_when_oauth_prepopulates_sync_cursor() -> None:
+    """First sync must scan historical messages even when OAuth pre-populates sync_cursor."""
+    now = datetime.now(UTC)
+    user = User(
+        id=uuid.uuid4(),
+        email="oauth-cursor@example.com",
+        full_name="OAuth Cursor",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    conn = FinancialConnection(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        provider=ConnectionProvider.GMAIL,
+        account_email="oauth-cursor@gmail.com",
+        status=ConnectionStatus.ACTIVE,
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        sync_cursor="3949941",
+        created_at=now,
+        updated_at=now,
+    )
+    conn.oauth_credential = OAuthCredential(
+        id=uuid.uuid4(),
+        connection_id=conn.id,
+        encrypted_access_token=encrypt_secret("ya29-valid"),
+        encrypted_refresh_token=encrypt_secret("1//refresh"),
+        token_type="Bearer",
+        scope="https://www.googleapis.com/auth/gmail.readonly",
+        expires_at=now + timedelta(hours=1),
+        created_at=now,
+        updated_at=now,
+    )
+
+    fake_session = _FakeSession()
+    fake_conn_repo = _FakeConnRepo(conn)
+    fake_sync_repo = _FakeSyncRepo()
+    fake_job_repo = _FakeJobRepo()
+    fake_record_repo = _FakeRecordRepo()
+
+    list_calls = 0
+    history_calls = 0
+
+    def gmail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_calls, history_calls
+        path = request.url.path
+        if path == "/gmail/v1/users/me/messages":
+            list_calls += 1
+            return httpx.Response(200, json={"messages": [{"id": "msg-hist-1"}]})
+        if path == "/gmail/v1/users/me/messages/msg-hist-1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg-hist-1",
+                    "threadId": "thr-1",
+                    "historyId": "3949950",
+                    "snippet": "Rs. 450.00 debited",
+                    "internalDate": str(int(now.timestamp() * 1000)),
+                    "payload": {
+                        "mimeType": "text/plain",
+                        "headers": [
+                            {"name": "From", "value": "alerts@hdfcbank.net"},
+                            {"name": "Subject", "value": "Debit alert: INR 450.00 spent via UPI"},
+                            {"name": "Date", "value": "Tue, 08 Dec 2026 10:00:00 +0000"},
+                        ],
+                        "body": {
+                            "data": _b64(
+                                "Dear Customer, Rs. 450.00 debited from A/c XX1234 "
+                                "to Swiggy via UPI."
+                            )
+                        },
+                        "parts": [],
+                    },
+                },
+            )
+        if path == "/gmail/v1/users/me/history":
+            history_calls += 1
+            return httpx.Response(200, json={"history": [], "historyId": "3949955"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gmail_handler)) as mock_http:
+        gmail_client = GmailClient(http_client=mock_http)
+        sync_service = EmailSyncService(
+            fake_session,  # type: ignore[arg-type]
+            gmail_client=gmail_client,
+            oauth_client=GoogleOAuthClient(),
+        )
+        sync_service.sync_repo = fake_sync_repo  # type: ignore[assignment]
+        sync_service.job_repo = fake_job_repo  # type: ignore[assignment]
+        sync_service.record_repo = fake_record_repo  # type: ignore[assignment]
+        sync_service.integration_service.connection_repo = fake_conn_repo  # type: ignore[assignment]
+        sync_service.classifier.record_repo = fake_record_repo  # type: ignore[assignment]
+        sync_service.extractor.record_repo = fake_record_repo  # type: ignore[assignment]
+
+        app.dependency_overrides[get_current_user] = lambda: user
+        app.dependency_overrides[get_email_sync_service] = lambda: sync_service
+
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                resp1 = await client.post(
+                    "/api/v1/ingestion/gmail/sync",
+                    json={"connection_id": str(conn.id), "full_sync": False},
+                )
+                assert resp1.status_code == 200
+                data1 = resp1.json()
+                assert data1["job_type"] == IngestionJobType.INITIAL_SYNC.value
+                assert data1["sync_mode"] == "full_list"
+                assert data1["search_query"] is not None
+                assert data1["fetched_count"] == 1
+                assert {record.id for record in fake_record_repo.refreshed} == set(
+                    fake_record_repo.rows
+                )
+                assert list_calls == 1
+                assert history_calls == 0
+
+                sync_state = fake_sync_repo.by_conn[conn.id]
+                assert sync_state.initial_sync_completed_at is not None
+
+                resp2 = await client.post(
+                    "/api/v1/ingestion/gmail/sync",
+                    json={"connection_id": str(conn.id), "full_sync": False},
+                )
+                assert resp2.status_code == 200
+                data2 = resp2.json()
+                assert data2["job_type"] == IngestionJobType.INCREMENTAL_SYNC.value
+                assert data2["sync_mode"] == "incremental_history"
+                assert data2["sync_cursor"] == "3949955"
+                assert history_calls == 1
         finally:
             app.dependency_overrides.clear()

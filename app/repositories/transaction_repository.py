@@ -96,7 +96,7 @@ class TransactionRepository(BaseRepository[Transaction]):
         stmt = (
             select(Transaction)
             .where(*filters)
-            .options(selectinload(Transaction.sources))
+            .options(selectinload(Transaction.sources), selectinload(Transaction.account))
             .order_by(Transaction.occurred_at.desc())
             .limit(limit)
             .offset(offset)
@@ -238,6 +238,67 @@ class TransactionRepository(BaseRepository[Transaction]):
                 for row in merchant_rows
             ],
         }
+
+    async def monthly_cashflow_series(
+        self,
+        user_id: uuid.UUID,
+        *,
+        start_at: datetime,
+        end_at: datetime,
+    ) -> list[dict[str, object]]:
+        """Aggregate monthly income, expenses, and refunds in PostgreSQL by currency."""
+        month_bucket = func.date_trunc("month", Transaction.occurred_at).label("month_start")
+        expense_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.DEBIT)
+                & (Transaction.kind == TransactionKind.EXPENSE),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+        refund_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.CREDIT)
+                & (Transaction.kind == TransactionKind.REFUND),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+        income_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.CREDIT)
+                & (Transaction.kind == TransactionKind.INCOME),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+        stmt = (
+            select(
+                month_bucket,
+                Transaction.currency,
+                func.coalesce(func.sum(income_expr), Decimal("0.00")).label("income"),
+                func.coalesce(func.sum(expense_expr), Decimal("0.00")).label("expenses"),
+                func.coalesce(func.sum(refund_expr), Decimal("0.00")).label("refunds"),
+            )
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.occurred_at >= start_at,
+                Transaction.occurred_at <= end_at,
+            )
+            .group_by(month_bucket, Transaction.currency)
+            .order_by(month_bucket.asc(), Transaction.currency.asc())
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return [
+            {
+                "month_start": row.month_start,
+                "currency": row.currency,
+                "income": row.income,
+                "expenses": row.expenses,
+                "refunds": row.refunds,
+            }
+            for row in rows
+        ]
 
     async def find_duplicate_candidates(
         self,
