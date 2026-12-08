@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints.accounts import router as accounts_router
 from app.api.v1.endpoints.ai_tools import router as ai_tools_router
+from app.api.v1.endpoints.assistant import router as assistant_router
 from app.api.v1.endpoints.categories import router as categories_router
 from app.api.v1.endpoints.credit_cards import router as credit_cards_router
 from app.api.v1.endpoints.documents import router as documents_router
@@ -73,6 +74,11 @@ api_v1_router.include_router(
     ai_tools_router,
     prefix="/ai-tools",
     tags=["ai-tools"],
+)
+api_v1_router.include_router(
+    assistant_router,
+    prefix="/assistant",
+    tags=["assistant"],
 )
 api_v1_router.include_router(
     integrations_router,

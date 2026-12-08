@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -12,6 +13,16 @@ from app.core.config import settings
 from app.core.exceptions import ExternalServiceError
 
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+@dataclass(frozen=True, slots=True)
+class LLMToolCompletion:
+    """Structured message returned by Groq chat completions with optional tool calls."""
+
+    content: str | None
+    tool_calls: list[dict[str, Any]]
+    raw_message: dict[str, Any]
+    finish_reason: str | None = None
 
 
 class GroqLLMClient:
@@ -23,7 +34,7 @@ class GroqLLMClient:
         api_key: str | None = None,
         model: str | None = None,
         http_client: httpx.AsyncClient | None = None,
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 30.0,
     ) -> None:
         self.api_key = api_key if api_key is not None else settings.GROQ_API_KEY
         self.model = model or settings.LLM_MODEL
@@ -43,31 +54,15 @@ class GroqLLMClient:
         async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
             yield client
 
-    async def complete_json(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        temperature: float = 0.0,
-    ) -> dict[str, Any]:
-        """Request a structured JSON object completion from Groq."""
+    async def _post_completion(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Execute a Groq Chat Completions request and return (first_message, finish_reason)."""
         if not self.api_key:
             raise ExternalServiceError("Groq API key is not configured.")
 
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "temperature": temperature,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-
         try:
             async with self._client() as client:
                 response = await client.post(
@@ -89,11 +84,36 @@ class GroqLLMClient:
 
         body = response.json()
         choices = body.get("choices") if isinstance(body, dict) else None
-        if not isinstance(choices, list) or not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ExternalServiceError("Groq response contained no choices.")
 
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ExternalServiceError("Groq response choice contained no message object.")
+
+        finish_raw = choices[0].get("finish_reason")
+        finish_reason = finish_raw if isinstance(finish_raw, str) else None
+        return message, finish_reason
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        """Request a structured JSON object completion from Groq."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        message, _ = await self._post_completion(payload)
+        content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise ExternalServiceError("Groq response message content was empty.")
 
@@ -106,3 +126,53 @@ class GroqLLMClient:
         if not isinstance(parsed, dict):
             raise ExternalServiceError("Groq JSON output must be an object.")
         return parsed
+
+    async def chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = "auto",
+        temperature: float = 0.0,
+    ) -> LLMToolCompletion:
+        """Request a tool-capable chat completion from Groq for LangGraph orchestration."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": temperature,
+            "messages": messages,
+        }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+
+        message, finish_reason = await self._post_completion(payload)
+        raw_content = message.get("content")
+        content = (
+            raw_content.strip()
+            if isinstance(raw_content, str) and raw_content.strip()
+            else None
+        )
+
+        raw_tool_calls = message.get("tool_calls")
+        tool_calls: list[dict[str, Any]] = []
+        if isinstance(raw_tool_calls, list):
+            for item in raw_tool_calls:
+                if isinstance(item, dict):
+                    tool_calls.append(item)
+
+        if content is None and not tool_calls:
+            raise ExternalServiceError("Groq response contained neither content nor tool calls.")
+
+        assistant_msg: dict[str, Any] = {"role": "assistant"}
+        if content is not None:
+            assistant_msg["content"] = content
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+
+        return LLMToolCompletion(
+            content=content,
+            tool_calls=tool_calls,
+            raw_message=assistant_msg,
+            finish_reason=finish_reason,
+        )

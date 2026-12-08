@@ -1,5 +1,6 @@
 """Integration tests against Neon PostgreSQL using rollback-isolated transactions."""
 
+import json
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import settings
 from app.core.security import decrypt_secret, encrypt_secret
+from app.infra.llm.client import GroqLLMClient, LLMToolCompletion
 from app.models.credit_card import CardNetwork, CreditCard
 from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachment
 from app.models.financial_account import AccountType, FinancialAccount
@@ -43,6 +45,8 @@ from app.models.transaction_match import MatchStatus
 from app.models.transaction_source import TransactionSource, TransactionSourceType
 from app.models.transfer import TransferStatus, TransferType
 from app.models.user import User
+from app.modules.agent.schemas import AgentQuestionRequest
+from app.modules.agent.service import FinancialAgentService
 from app.modules.ai_tools.registry import FinancialToolRegistry
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
@@ -1308,3 +1312,134 @@ async def test_phase5_batch4_ai_tools_sql_ledger_and_tenant_isolation(
         },
     )
     assert b_summary.data["by_currency"] == []
+
+
+@pytest.mark.integration
+async def test_phase5_batch5_langgraph_agent_with_neon_sql_and_rag(
+    db_session: AsyncSession,
+) -> None:
+    """Verify compiled LangGraph agent queries real Neon SQL ledger & RAG chunks cleanly."""
+    user_repo = UserRepository(db_session)
+    acct_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+
+    user, _ = await user_repo.get_or_create_dev_user(
+        email=f"lg-int-{uuid.uuid4()}@example.com",
+        full_name="LangGraph Integration User",
+    )
+    bank = FinancialAccount(
+        user_id=user.id,
+        name="ICICI Savings",
+        account_type=AccountType.BANK,
+        institution="ICICI",
+        currency="INR",
+        current_balance=Decimal("42000.00"),
+        is_active=True,
+    )
+    await acct_repo.add(bank)
+    await tx_repo.add(
+        Transaction(
+            user_id=user.id,
+            account_id=bank.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("650.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 12, 13, 0, tzinfo=UTC),
+            merchant_name="Swiggy",
+            description="Lunch Order",
+            category="Food and dining",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.POSTED,
+        )
+    )
+
+    embedder: Any = _PgTestEmbedder()
+    doc_svc = DocumentIntelligenceService(
+        db_session,
+        embedding_service=DocumentEmbeddingService(db_session, embedding_client=embedder),
+    )
+    await doc_svc.ingest_text_document(
+        user,
+        TextDocumentIngestRequest(
+            title="ICICI Savings Notice",
+            raw_text=(
+                "Fee Information\n"
+                "Minimum quarterly average balance shortfall fee is Rs 500 plus GST."
+            ),
+            source_ref=f"notice:lg-{uuid.uuid4()}",
+            document_type=FinancialDocumentType.FEE_EXPLANATION,
+            auto_index=True,
+        ),
+    )
+
+    class _IntegrationStubLLM(GroqLLMClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="test-key")
+            self.step = 0
+
+        async def chat_with_tools(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            tool_choice: str | dict[str, Any] | None = "auto",
+            temperature: float = 0.0,
+        ) -> LLMToolCompletion:
+            _ = (tools, tool_choice, temperature)
+            self.step += 1
+            if self.step == 1:
+                tc = [
+                    {
+                        "id": "call_spend",
+                        "type": "function",
+                        "function": {
+                            "name": "get_spending_summary",
+                            "arguments": json.dumps(
+                                {
+                                    "start_at": "2026-03-01T00:00:00Z",
+                                    "end_at": "2026-03-31T23:59:59Z",
+                                    "category": "food",
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "call_doc",
+                        "type": "function",
+                        "function": {
+                            "name": "search_financial_documents",
+                            "arguments": json.dumps(
+                                {
+                                    "question": "shortfall fee",
+                                    "mode": "keyword",
+                                }
+                            ),
+                        },
+                    },
+                ]
+                return LLMToolCompletion(
+                    content=None,
+                    tool_calls=tc,
+                    raw_message={"role": "assistant", "tool_calls": tc},
+                )
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            spend_payload = json.loads(tool_msgs[0]["content"])
+            assert spend_payload["data"]["by_currency"][0]["gross_expense"] == "650.00"
+            return LLMToolCompletion(
+                content="March food spend is INR 650.00; notice states shortfall fee Rs 500 [C1].",
+                tool_calls=[],
+                raw_message={"role": "assistant", "content": "Done"},
+            )
+
+    agent_svc = FinancialAgentService(db_session, llm_client=_IntegrationStubLLM())
+    ans = await agent_svc.ask(
+        user,
+        AgentQuestionRequest(
+            question="How much did I spend on food in March and what does my notice say on fees?",
+        ),
+    )
+    assert ans.intent == "hybrid"
+    assert ans.grounded is True
+    assert len(ans.citations) >= 1
+    assert ans.citations[0].section_type == "fee_information"
