@@ -105,6 +105,7 @@ class Settings(BaseSettings):
     # Vector Embeddings (Gemini only)
     EMBEDDING_PROVIDER: str = "gemini"
     EMBEDDING_MODEL: str = "gemini-embedding-001"
+    EMBEDDING_DIMENSIONS: int = 1536
     GEMINI_API_KEY: str | None = None
 
     # Locale Defaults

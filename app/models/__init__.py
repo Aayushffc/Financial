@@ -9,6 +9,13 @@ from app.models.financial_connection import (
     ConnectionStatus,
     FinancialConnection,
 )
+from app.models.financial_document import (
+    DocumentChunk,
+    DocumentIndexingStatus,
+    DocumentSourceOrigin,
+    FinancialDocument,
+    FinancialDocumentType,
+)
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.merchant import Merchant, MerchantAlias
 from app.models.oauth_credential import OAuthCredential
@@ -48,11 +55,16 @@ __all__ = [
     "ConnectionProvider",
     "ConnectionStatus",
     "CreditCard",
+    "DocumentChunk",
+    "DocumentIndexingStatus",
+    "DocumentSourceOrigin",
     "EmailAttachment",
     "EmailClassification",
     "EmailSync",
     "FinancialAccount",
     "FinancialConnection",
+    "FinancialDocument",
+    "FinancialDocumentType",
     "IngestionJob",
     "IngestionJobStatus",
     "IngestionJobType",

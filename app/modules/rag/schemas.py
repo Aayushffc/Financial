@@ -1,0 +1,170 @@
+"""Pydantic schemas for Phase 5 Batches 1-2 document intelligence, chunking, and retrieval."""
+
+import uuid
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models.financial_document import (
+    DocumentIndexingStatus,
+    DocumentSourceOrigin,
+    FinancialDocumentType,
+)
+
+
+class TextDocumentIngestRequest(BaseModel):
+    """Ingest cleaned or raw unstructured financial text into document intelligence."""
+
+    title: str = Field(min_length=1, max_length=255)
+    raw_text: str = Field(min_length=1)
+    source_ref: str = Field(min_length=1, max_length=255)
+    document_type: FinancialDocumentType | None = None
+    source_origin: DocumentSourceOrigin = DocumentSourceOrigin.MANUAL_TEXT
+    document_date: datetime | None = None
+    account_id: uuid.UUID | None = None
+    statement_id: uuid.UUID | None = None
+    raw_financial_record_id: uuid.UUID | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    auto_index: bool = True
+
+
+class PdfDocumentIngestRequest(BaseModel):
+    """Parse base64 PDF bytes strictly in memory and ingest clean extracted text."""
+
+    title: str = Field(min_length=1, max_length=255)
+    file_name: str = Field(min_length=1, max_length=255)
+    content_base64: str = Field(min_length=1)
+    source_ref: str | None = Field(default=None, max_length=255)
+    document_type: FinancialDocumentType | None = None
+    document_date: datetime | None = None
+    account_id: uuid.UUID | None = None
+    statement_id: uuid.UUID | None = None
+    password: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    auto_index: bool = True
+
+
+class DocumentChunkResponse(BaseModel):
+    """Serialized section chunk stored for retrieval."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    chunk_index: int
+    section_type: str
+    page_number: int | None = None
+    chunk_text: str
+    token_count: int
+    chunk_hash: str
+    has_embedding: bool = False
+    chunk_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class FinancialDocumentResponse(BaseModel):
+    """Serialized FinancialDocument metadata and extracted text summary."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    account_id: uuid.UUID | None = None
+    statement_id: uuid.UUID | None = None
+    raw_financial_record_id: uuid.UUID | None = None
+    document_type: FinancialDocumentType
+    source_origin: DocumentSourceOrigin
+    title: str
+    document_date: datetime | None = None
+    source_ref: str
+    content_hash: str
+    clean_text: str
+    page_count: int | None = None
+    indexing_status: DocumentIndexingStatus
+    embedding_model: str | None = None
+    embedding_version: str | None = None
+    chunk_count: int
+    doc_metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+    chunks: list[DocumentChunkResponse] = Field(default_factory=list)
+
+
+class FinancialDocumentIngestResponse(BaseModel):
+    """Outcome of document ingestion and optional chunking/embedding."""
+
+    document: FinancialDocumentResponse | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
+    unchanged: bool = False
+    embedded_chunks: int = 0
+
+
+class FinancialDocumentListResponse(BaseModel):
+    """Paginated list of user FinancialDocuments."""
+
+    items: list[FinancialDocumentResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class EmbedDocumentRequest(BaseModel):
+    """Options for chunking and embedding a stored FinancialDocument."""
+
+    force: bool = False
+
+
+class EmbedDocumentResponse(BaseModel):
+    """Summary of document chunk embedding execution."""
+
+    document_id: uuid.UUID
+    indexing_status: DocumentIndexingStatus
+    chunk_count: int
+    embedded_chunks: int
+    skipped_unchanged: bool
+    embedding_model: str | None = None
+    embedding_version: str | None = None
+
+
+class DocumentSearchRequest(BaseModel):
+    """Query and filter options for semantic, keyword, or hybrid document retrieval."""
+
+    query: str = Field(min_length=1, max_length=1000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=6, ge=1, le=50)
+    min_similarity: float = Field(default=0.25, ge=0.0, le=1.0)
+    document_ids: list[uuid.UUID] | None = None
+    document_types: list[FinancialDocumentType] | None = None
+    section_types: list[str] | None = None
+    account_id: uuid.UUID | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class RetrievedChunk(BaseModel):
+    """Single retrieved chunk paired with originating document provenance and scores."""
+
+    chunk_id: uuid.UUID
+    document_id: uuid.UUID
+    document_title: str
+    document_type: FinancialDocumentType
+    source_origin: DocumentSourceOrigin
+    document_date: datetime | None = None
+    chunk_index: int
+    section_type: str
+    page_number: int | None = None
+    chunk_text: str
+    token_count: int
+    semantic_score: float | None = None
+    keyword_score: float | None = None
+    hybrid_score: float
+    chunk_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentSearchResponse(BaseModel):
+    """Retrieval results returned by semantic, keyword, or hybrid search."""
+
+    query: str
+    mode: str
+    total_hits: int
+    results: list[RetrievedChunk]

@@ -1,5 +1,6 @@
-"""LLM infrastructure exports."""
+"""LLM and embedding infrastructure exports."""
 
 from app.infra.llm.client import GroqLLMClient
+from app.infra.llm.embeddings import GeminiEmbeddingClient
 
-__all__ = ["GroqLLMClient"]
+__all__ = ["GeminiEmbeddingClient", "GroqLLMClient"]

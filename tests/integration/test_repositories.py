@@ -4,6 +4,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +16,12 @@ from app.models.credit_card import CardNetwork, CreditCard
 from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachment
 from app.models.financial_account import AccountType, FinancialAccount
 from app.models.financial_connection import ConnectionProvider, ConnectionStatus
+from app.models.financial_document import (
+    DocumentChunk,
+    DocumentIndexingStatus,
+    FinancialDocument,
+    FinancialDocumentType,
+)
 from app.models.ingestion_job import IngestionJobStatus, IngestionJobType
 from app.models.merchant import Merchant, MerchantAlias
 from app.models.raw_financial_record import (
@@ -36,12 +43,18 @@ from app.models.transaction_match import MatchStatus
 from app.models.transaction_source import TransactionSource, TransactionSourceType
 from app.models.transfer import TransferStatus, TransferType
 from app.models.user import User
+from app.modules.rag.document_service import DocumentIntelligenceService
+from app.modules.rag.embedding_service import DocumentEmbeddingService
+from app.modules.rag.retrieval_service import DocumentRetrievalService
+from app.modules.rag.schemas import DocumentSearchRequest, TextDocumentIngestRequest
 from app.repositories import (
     CreditCardRepository,
+    DocumentChunkRepository,
     EmailAttachmentRepository,
     EmailSyncRepository,
     FinancialAccountRepository,
     FinancialConnectionRepository,
+    FinancialDocumentRepository,
     IngestionJobRepository,
     MerchantAliasRepository,
     MerchantRepository,
@@ -949,3 +962,151 @@ async def test_phase4_batch5_recurring_detection_and_persistence(
                     next_due_date=datetime(2026, 4, 15, tzinfo=UTC).date(),
                 )
             )
+
+
+class _PgTestEmbedder:
+    """Deterministic 1536-dim Gemini embedder double for Neon pgvector integration tests."""
+
+    model = "gemini-embedding-001"
+    embedding_version = "v1-1536"
+    is_configured = True
+
+    def _vector(self, text: str) -> list[float]:
+        lower = text.lower()
+        vec = [0.001] * 1536
+        if "maintenance" in lower or "fee" in lower:
+            vec[0] = 0.98
+        if "statement" in lower or "balance" in lower:
+            vec[1] = 0.95
+        if "swiggy" in lower or "food" in lower:
+            vec[2] = 0.95
+        return vec
+
+    async def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+    async def embed_documents(
+        self,
+        texts: list[str],
+        *,
+        titles: list[str | None] | None = None,
+        batch_size: int = 32,
+    ) -> list[list[float]]:
+        _ = titles, batch_size
+        return [self._vector(t) for t in texts]
+
+
+@pytest.mark.integration
+async def test_phase5_batch1_2_documents_pgvector_and_fts(
+    db_session: AsyncSession,
+) -> None:
+    """Verify Neon pgvector cosine similarity, PostgreSQL FTS, hybrid RRF, and FK isolation."""
+    user_repo = UserRepository(db_session)
+    doc_repo = FinancialDocumentRepository(db_session)
+    chunk_repo = DocumentChunkRepository(db_session)
+    _ = doc_repo
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"rag-a-{uuid.uuid4()}@example.com",
+        full_name="RAG User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"rag-b-{uuid.uuid4()}@example.com",
+        full_name="RAG User B",
+    )
+
+    embedder: Any = _PgTestEmbedder()
+    embed_svc = DocumentEmbeddingService(db_session, embedding_client=embedder)
+    doc_svc = DocumentIntelligenceService(db_session, embedding_service=embed_svc)
+    retrieval_svc = DocumentRetrievalService(db_session, embedding_client=embedder)
+
+    # OTP email is skipped and creates zero document/chunk rows
+    otp_skip = await doc_svc.ingest_text_document(
+        user_a,
+        TextDocumentIngestRequest(
+            title="Login OTP",
+            raw_text="Your verification code OTP is 123456.",
+            source_ref=f"gmail:otp-{uuid.uuid4()}",
+        ),
+    )
+    assert otp_skip.skipped is True
+
+    # Financial statement text is masked, chunked into sections, and embedded into pgvector
+    ingest_res = await doc_svc.ingest_text_document(
+        user_a,
+        TextDocumentIngestRequest(
+            title="HDFC Bank Statement March 2026",
+            raw_text=(
+                "[Page 1]\n"
+                "Statement Summary\n"
+                "Opening Balance Rs 45,000.00 Closing Balance Rs 38,200.00\n\n"
+                "Fee Information\n"
+                "Card 4111 2222 3333 9876 incurred annual maintenance charge of Rs 590.00."
+            ),
+            source_ref=f"stmt:pg-{uuid.uuid4()}",
+            document_type=FinancialDocumentType.BANK_STATEMENT,
+            document_date=datetime(2026, 3, 31, tzinfo=UTC),
+        ),
+    )
+    assert ingest_res.document is not None
+    assert ingest_res.document.indexing_status == DocumentIndexingStatus.EMBEDDED
+    assert ingest_res.embedded_chunks == 2
+    assert "4111" not in ingest_res.document.clean_text
+    assert "XXXX-XXXX-XXXX-9876" in ingest_res.document.clean_text
+
+    # Re-ingesting identical text with same source_ref detects unchanged hash and avoids work
+    re_ingest = await doc_svc.ingest_text_document(
+        user_a,
+        TextDocumentIngestRequest(
+            title="HDFC Bank Statement March 2026",
+            raw_text=(
+                "[Page 1]\n"
+                "Statement Summary\n"
+                "Opening Balance Rs 45,000.00 Closing Balance Rs 38,200.00\n\n"
+                "Fee Information\n"
+                "Card 4111 2222 3333 9876 incurred annual maintenance charge of Rs 590.00."
+            ),
+            source_ref=ingest_res.document.source_ref,
+            document_type=FinancialDocumentType.BANK_STATEMENT,
+        ),
+    )
+    assert re_ingest.unchanged is True
+    assert re_ingest.embedded_chunks == 0
+
+    # Real Neon pgvector + PostgreSQL FTS hybrid search
+    hybrid = await retrieval_svc.search_documents(
+        user_a,
+        DocumentSearchRequest(
+            query="annual maintenance charge",
+            mode="hybrid",
+            top_k=5,
+            document_types=[FinancialDocumentType.BANK_STATEMENT],
+        ),
+    )
+    assert hybrid.total_hits >= 1
+    assert hybrid.results[0].section_type == "fee_information"
+    assert hybrid.results[0].semantic_score is not None
+    assert hybrid.results[0].keyword_score is not None
+
+    # Tenant isolation: User B receives zero hits and cannot insert chunks into User A's doc
+    user_b_hits = await retrieval_svc.search_documents(
+        user_b,
+        DocumentSearchRequest(query="maintenance charge", mode="hybrid", top_k=5),
+    )
+    assert user_b_hits.total_hits == 0
+
+    async with db_session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await chunk_repo.add(
+                DocumentChunk(
+                    user_id=user_b.id,
+                    document_id=ingest_res.document.id,
+                    chunk_index=99,
+                    section_type="fee_information",
+                    chunk_text="Cross tenant chunk",
+                    token_count=3,
+                    chunk_hash="z" * 64,
+                    chunk_metadata={},
+                )
+            )
+    assert isinstance(FinancialDocument, type)

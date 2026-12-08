@@ -6,6 +6,10 @@ from app.repositories.credit_card_repository import CreditCardRepository
 from app.repositories.email_attachment_repository import EmailAttachmentRepository
 from app.repositories.email_sync_repository import EmailSyncRepository
 from app.repositories.financial_connection_repository import FinancialConnectionRepository
+from app.repositories.financial_document_repository import (
+    DocumentChunkRepository,
+    FinancialDocumentRepository,
+)
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.repositories.merchant_repository import MerchantAliasRepository, MerchantRepository
 from app.repositories.oauth_credential_repository import OAuthCredentialRepository
@@ -23,10 +27,12 @@ from app.repositories.user_repository import UserRepository
 __all__ = [
     "BaseRepository",
     "CreditCardRepository",
+    "DocumentChunkRepository",
     "EmailAttachmentRepository",
     "EmailSyncRepository",
     "FinancialAccountRepository",
     "FinancialConnectionRepository",
+    "FinancialDocumentRepository",
     "IngestionJobRepository",
     "MerchantAliasRepository",
     "MerchantRepository",
