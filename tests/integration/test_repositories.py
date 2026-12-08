@@ -43,6 +43,7 @@ from app.models.transaction_match import MatchStatus
 from app.models.transaction_source import TransactionSource, TransactionSourceType
 from app.models.transfer import TransferStatus, TransferType
 from app.models.user import User
+from app.modules.ai_tools.registry import FinancialToolRegistry
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
 from app.modules.rag.retrieval_service import DocumentRetrievalService
@@ -1135,3 +1136,175 @@ async def test_phase5_batch1_2_documents_pgvector_and_fts(
                 )
             )
     assert isinstance(FinancialDocument, type)
+
+
+@pytest.mark.integration
+async def test_phase5_batch4_ai_tools_sql_ledger_and_tenant_isolation(
+    db_session: AsyncSession,
+) -> None:
+    """Verify Batch 4 SQL AI tools compute exact ledger math while isolating tenants."""
+    user_repo = UserRepository(db_session)
+    acct_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"aitools-a-{uuid.uuid4()}@example.com",
+        full_name="AI Tools User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"aitools-b-{uuid.uuid4()}@example.com",
+        full_name="AI Tools User B",
+    )
+
+    bank_a = FinancialAccount(
+        user_id=user_a.id,
+        name="HDFC Savings",
+        account_type=AccountType.BANK,
+        institution="HDFC Bank",
+        currency="INR",
+        current_balance=Decimal("50000.00"),
+        is_active=True,
+    )
+    await acct_repo.add(bank_a)
+
+    # User A food spend: March = 1200 + 800 = 2000 (transfer & reversed excluded!), Feb = 1500
+    tx_entries = [
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("1200.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 10, 12, 0, tzinfo=UTC),
+            merchant_name="Swiggy",
+            description="Swiggy Dinner",
+            category="Food and dining",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.POSTED,
+        ),
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("800.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 15, 19, 0, tzinfo=UTC),
+            merchant_name="Zomato",
+            description="Zomato Lunch",
+            category="Food and dining",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.RECONCILED,
+        ),
+        # Internal transfer must NOT inflate spending
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.TRANSFER,
+            amount=Decimal("9000.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 18, 10, 0, tzinfo=UTC),
+            merchant_name="Self Transfer",
+            description="Transfer to savings",
+            category="Food and dining",
+            payment_method=PaymentMethod.NET_BANKING,
+            status=TransactionStatus.POSTED,
+        ),
+        # Credit card bill payment must NOT inflate food spending
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.CARD_PAYMENT,
+            amount=Decimal("500.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 20, 10, 0, tzinfo=UTC),
+            merchant_name="HDFC Card Bill",
+            description="Card payment",
+            category="Food and dining",
+            payment_method=PaymentMethod.BANK_TRANSFER,
+            status=TransactionStatus.POSTED,
+        ),
+        # Partial refund offsets net spend cleanly (gross 2000, refund 300 -> net 1700)
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.CREDIT,
+            kind=TransactionKind.REFUND,
+            amount=Decimal("300.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 21, 10, 0, tzinfo=UTC),
+            merchant_name="Swiggy",
+            description="Swiggy Refund",
+            category="Food and dining",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.RECONCILED,
+        ),
+        # February baseline spend = 1500
+        Transaction(
+            user_id=user_a.id,
+            account_id=bank_a.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("1500.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 2, 14, 20, 0, tzinfo=UTC),
+            merchant_name="Swiggy",
+            description="Feb Food Order",
+            category="Food and dining",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.POSTED,
+        ),
+    ]
+    for item in tx_entries:
+        await tx_repo.add(item)
+
+    registry = FinancialToolRegistry()
+
+    balances = await registry.invoke(
+        user=user_a,
+        session=db_session,
+        tool_name="get_account_balances",
+        arguments={},
+    )
+    assert balances.data["summary"]["total_liquid_assets"] == "50000.00"
+
+    cmp_res = await registry.invoke(
+        user=user_a,
+        session=db_session,
+        tool_name="compare_spending_periods",
+        arguments={
+            "current_start": "2026-03-01T00:00:00Z",
+            "current_end": "2026-03-31T23:59:59Z",
+            "previous_start": "2026-02-01T00:00:00Z",
+            "previous_end": "2026-02-28T23:59:59Z",
+            "category": "food",
+        },
+    )
+    inr_cmp = cmp_res.data["comparisons_by_currency"][0]
+    assert inr_cmp["current_gross_expense"] == "2000.00"
+    assert inr_cmp["previous_gross_expense"] == "1500.00"
+    assert inr_cmp["delta_amount"] == "500.00"
+    assert inr_cmp["spent_more"] is True
+
+    tx_search = await registry.invoke(
+        user=user_a,
+        session=db_session,
+        tool_name="search_transactions",
+        arguments={"merchant_query": "swiggy", "limit": 10},
+    )
+    assert tx_search.data["total"] == 3
+
+    # Tenant B sees zero spending and zero transactions
+    b_summary = await registry.invoke(
+        user=user_b,
+        session=db_session,
+        tool_name="get_spending_summary",
+        arguments={
+            "start_at": "2026-03-01T00:00:00Z",
+            "end_at": "2026-03-31T23:59:59Z",
+        },
+    )
+    assert b_summary.data["by_currency"] == []

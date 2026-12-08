@@ -4,8 +4,8 @@ import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from sqlalchemy import case, func, or_, select
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
@@ -52,7 +52,10 @@ class TransactionRepository(BaseRepository[Transaction]):
         kind: TransactionKind | None = None,
         direction: TransactionDirection | None = None,
         category: str | None = None,
+        merchant_query: str | None = None,
         status: TransactionStatus | None = None,
+        min_amount: Decimal | None = None,
+        max_amount: Decimal | None = None,
         start_at: datetime | None = None,
         end_at: datetime | None = None,
         limit: int = 50,
@@ -67,9 +70,21 @@ class TransactionRepository(BaseRepository[Transaction]):
         if direction is not None:
             filters.append(Transaction.direction == direction)
         if category is not None:
-            filters.append(Transaction.category == category)
+            filters.append(func.lower(Transaction.category) == category.strip().lower())
+        if merchant_query is not None and merchant_query.strip():
+            term = f"%{merchant_query.strip()}%"
+            filters.append(
+                or_(
+                    Transaction.merchant_name.ilike(term),
+                    Transaction.description.ilike(term),
+                )
+            )
         if status is not None:
             filters.append(Transaction.status == status)
+        if min_amount is not None:
+            filters.append(Transaction.amount >= min_amount)
+        if max_amount is not None:
+            filters.append(Transaction.amount <= max_amount)
         if start_at is not None:
             filters.append(Transaction.occurred_at >= start_at)
         if end_at is not None:
@@ -88,6 +103,141 @@ class TransactionRepository(BaseRepository[Transaction]):
         )
         items = list((await self.session.execute(stmt)).scalars().all())
         return items, total
+
+    async def summarize_spending(
+        self,
+        user_id: uuid.UUID,
+        *,
+        start_at: datetime,
+        end_at: datetime,
+        account_id: uuid.UUID | None = None,
+        category: str | None = None,
+        merchant_query: str | None = None,
+    ) -> dict[str, object]:
+        """Aggregate expenses, refunds, and income in PostgreSQL excluding transfers/card bills."""
+        base_filters = [
+            Transaction.user_id == user_id,
+            Transaction.occurred_at >= start_at,
+            Transaction.occurred_at <= end_at,
+        ]
+        if account_id is not None:
+            base_filters.append(Transaction.account_id == account_id)
+        if category is not None and category.strip():
+            base_filters.append(func.lower(Transaction.category) == category.strip().lower())
+        if merchant_query is not None and merchant_query.strip():
+            term = f"%{merchant_query.strip()}%"
+            base_filters.append(
+                or_(
+                    Transaction.merchant_name.ilike(term),
+                    Transaction.description.ilike(term),
+                )
+            )
+
+        expense_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.DEBIT)
+                & (Transaction.kind == TransactionKind.EXPENSE),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+        refund_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.CREDIT)
+                & (Transaction.kind == TransactionKind.REFUND),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+        income_expr = case(
+            (
+                (Transaction.direction == TransactionDirection.CREDIT)
+                & (Transaction.kind == TransactionKind.INCOME),
+                Transaction.amount,
+            ),
+            else_=Decimal("0.00"),
+        )
+
+        currency_stmt = (
+            select(
+                Transaction.currency,
+                func.coalesce(func.sum(expense_expr), Decimal("0.00")).label("gross_expense"),
+                func.coalesce(func.sum(refund_expr), Decimal("0.00")).label("refund_total"),
+                func.coalesce(func.sum(income_expr), Decimal("0.00")).label("income_total"),
+                func.count(Transaction.id).label("tx_count"),
+            )
+            .where(*base_filters)
+            .group_by(Transaction.currency)
+            .order_by(Transaction.currency.asc())
+        )
+        currency_rows = (await self.session.execute(currency_stmt)).all()
+
+        category_stmt = (
+            select(
+                Transaction.currency,
+                Transaction.category.label("category"),
+                func.coalesce(func.sum(Transaction.amount), Decimal("0.00")).label("total_amount"),
+                func.count(Transaction.id).label("tx_count"),
+            )
+            .where(
+                *base_filters,
+                Transaction.direction == TransactionDirection.DEBIT,
+                Transaction.kind == TransactionKind.EXPENSE,
+            )
+            .group_by(Transaction.currency, Transaction.category)
+            .order_by(func.sum(Transaction.amount).desc())
+        )
+        category_rows = (await self.session.execute(category_stmt)).all()
+
+        merchant_stmt = (
+            select(
+                Transaction.currency,
+                Transaction.merchant_name.label("merchant_name"),
+                func.coalesce(func.sum(Transaction.amount), Decimal("0.00")).label("total_amount"),
+                func.count(Transaction.id).label("tx_count"),
+            )
+            .where(
+                *base_filters,
+                Transaction.direction == TransactionDirection.DEBIT,
+                Transaction.kind == TransactionKind.EXPENSE,
+            )
+            .group_by(Transaction.currency, Transaction.merchant_name)
+            .order_by(func.sum(Transaction.amount).desc())
+            .limit(10)
+        )
+        merchant_rows = (await self.session.execute(merchant_stmt)).all()
+
+        return {
+            "by_currency": [
+                {
+                    "currency": row.currency,
+                    "gross_expense": row.gross_expense,
+                    "refund_total": row.refund_total,
+                    "net_expense": row.gross_expense - row.refund_total,
+                    "income_total": row.income_total,
+                    "transaction_count": int(row.tx_count),
+                }
+                for row in currency_rows
+            ],
+            "by_category": [
+                {
+                    "currency": row.currency,
+                    "category": row.category or "Uncategorized",
+                    "total_amount": row.total_amount,
+                    "transaction_count": int(row.tx_count),
+                }
+                for row in category_rows
+            ],
+            "top_merchants": [
+                {
+                    "currency": row.currency,
+                    "merchant_name": row.merchant_name or "Unknown Merchant",
+                    "total_amount": row.total_amount,
+                    "transaction_count": int(row.tx_count),
+                }
+                for row in merchant_rows
+            ],
+        }
 
     async def find_duplicate_candidates(
         self,
