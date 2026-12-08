@@ -21,6 +21,8 @@ from app.modules.rag.schemas import (
     FinancialDocumentListResponse,
     FinancialDocumentResponse,
     PdfDocumentIngestRequest,
+    RagBatchPromoteRequest,
+    RagBatchPromoteResponse,
     TextDocumentIngestRequest,
 )
 from app.modules.rag.service import FinancialRagService
@@ -108,6 +110,20 @@ async def ingest_pdf_document(
 ) -> FinancialDocumentIngestResponse:
     """Parse PDF bytes in memory via pypdf, index clean text chunks, and discard raw PDF."""
     return await service.ingest_pdf_document(current_user, payload)
+
+
+@router.post(
+    "/promote-batch",
+    response_model=RagBatchPromoteResponse,
+    summary="Selectively promote high-signal Gmail statements, bills & notices to RAG",
+)
+async def promote_high_signal_documents_batch(
+    payload: RagBatchPromoteRequest,
+    current_user: CurrentUser,
+    service: DocumentServiceDep,
+) -> RagBatchPromoteResponse:
+    """Filter high-signal financial emails, skip OTPs/noise, and index into RAG."""
+    return await service.promote_high_signal_records_batch(current_user, payload)
 
 
 @router.post(

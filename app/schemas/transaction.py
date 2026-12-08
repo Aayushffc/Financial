@@ -209,3 +209,38 @@ class TransactionListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class RawRecordBatchPromoteRequest(BaseModel):
+    """Parameters for bulk-promoting extracted Gmail records into ledger transactions."""
+
+    limit: int = Field(default=200, ge=1, le=500)
+    default_account_id: uuid.UUID | None = None
+    fallback_to_single_active_account: bool = True
+    confirm_potential_duplicates: bool = False
+    auto_categorize: bool = True
+    use_llm_fallback: bool = False
+
+
+class UnmatchedRawRecordSummary(BaseModel):
+    """Extracted record skipped during batch promotion for human review."""
+
+    record_id: uuid.UUID
+    subject: str
+    received_at: datetime
+    account_hint: str | None = None
+    amount: Decimal | None = None
+    reason: str
+
+
+class RawRecordBatchPromoteResponse(BaseModel):
+    """Summary of bulk promotion from extracted Gmail records to canonical transactions."""
+
+    scanned: int
+    promoted: int
+    skipped_existing: int
+    needs_account_review: int
+    duplicates_flagged: int
+    skipped_incomplete: int
+    transactions: list[TransactionResponse] = Field(default_factory=list)
+    unmatched_records: list[UnmatchedRawRecordSummary] = Field(default_factory=list)

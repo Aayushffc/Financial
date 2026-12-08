@@ -159,3 +159,26 @@ class RawFinancialRecordRepository(BaseRepository[RawFinancialRecord]):
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+
+    async def list_for_rag_promotion(
+        self,
+        user_id: uuid.UUID,
+        *,
+        classifications: Sequence[EmailClassification],
+        limit: int = 100,
+    ) -> list[RawFinancialRecord]:
+        """Fetch recent high-signal raw records suitable for RAG document promotion."""
+        if not classifications:
+            return []
+        stmt = (
+            select(RawFinancialRecord)
+            .where(
+                RawFinancialRecord.user_id == user_id,
+                RawFinancialRecord.classification.in_(list(classifications)),
+            )
+            .order_by(RawFinancialRecord.received_at.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())

@@ -1,19 +1,23 @@
 """Application service for canonical Transactions and TransactionSource provenance."""
 
+import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
-from app.models.financial_account import FinancialAccount
+from app.models.financial_account import AccountType, FinancialAccount
 from app.models.raw_financial_record import (
+    EmailClassification,
     RawFinancialRecord,
     RawSourceType,
     RecordProcessingStatus,
 )
 from app.models.transaction import (
+    PaymentMethod,
     Transaction,
     TransactionDirection,
     TransactionKind,
@@ -28,6 +32,8 @@ from app.repositories.transaction_repository import (
     TransactionSourceRepository,
 )
 from app.schemas.transaction import (
+    RawRecordBatchPromoteRequest,
+    RawRecordBatchPromoteResponse,
     RawRecordTransactionCreate,
     TransactionAccountSummary,
     TransactionCreate,
@@ -37,7 +43,10 @@ from app.schemas.transaction import (
     TransactionSourceCreate,
     TransactionSourceResponse,
     TransactionUpdate,
+    UnmatchedRawRecordSummary,
 )
+
+_HINT_LAST4_RE = re.compile(r"(\d{4})\b")
 
 
 def _serialize_source(source: TransactionSource) -> TransactionSourceResponse:
@@ -548,3 +557,225 @@ class TransactionService:
             raise NotFoundError("Transaction not found")
         await self.tx_repo.delete(tx)
         await self.tx_repo.flush()
+
+    @staticmethod
+    def _extract_hint_digits(raw: object) -> str | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        m = _HINT_LAST4_RE.search(raw.strip())
+        return m.group(1) if m else None
+
+    @staticmethod
+    def _parse_extracted_payment_method(raw: object) -> PaymentMethod:
+        if isinstance(raw, str):
+            try:
+                return PaymentMethod(raw.strip().lower())
+            except ValueError:
+                pass
+        return PaymentMethod.BANK_TRANSFER
+
+    @staticmethod
+    def _parse_extracted_kind(
+        raw_kind: object,
+        direction: TransactionDirection,
+    ) -> TransactionKind:
+        if isinstance(raw_kind, str):
+            try:
+                return TransactionKind(raw_kind.strip().lower())
+            except ValueError:
+                pass
+        return (
+            TransactionKind.INCOME
+            if direction == TransactionDirection.CREDIT
+            else TransactionKind.EXPENSE
+        )
+
+    def _match_account_for_record(
+        self,
+        record: RawFinancialRecord,
+        extracted: dict[str, object],
+        accounts_by_digits: dict[str, list[FinancialAccount]],
+        active_accounts: list[FinancialAccount],
+        *,
+        default_account_id: uuid.UUID | None,
+        fallback_to_single_active: bool,
+    ) -> tuple[uuid.UUID | None, str | None, str | None]:
+        """Match an extracted record's account_hint against user accounts/cards."""
+        digits = self._extract_hint_digits(extracted.get("account_hint"))
+        if digits is not None:
+            candidates = accounts_by_digits.get(digits, [])
+            if len(candidates) == 1:
+                return candidates[0].id, digits, None
+            if len(candidates) > 1:
+                prefers_card = (
+                    record.classification == EmailClassification.CARD_ALERT
+                    or extracted.get("payment_method") == PaymentMethod.CREDIT_CARD.value
+                )
+                narrowed = [
+                    acc
+                    for acc in candidates
+                    if (acc.account_type == AccountType.CREDIT_CARD) == prefers_card
+                ]
+                if len(narrowed) == 1:
+                    return narrowed[0].id, digits, None
+                return None, digits, "ambiguous_account_hint"
+            return None, digits, "unmatched_account_hint"
+
+        if default_account_id is not None:
+            return default_account_id, None, None
+        if fallback_to_single_active and len(active_accounts) == 1:
+            return active_accounts[0].id, None, None
+        return None, None, "missing_account_hint"
+
+    async def promote_extracted_records_batch(
+        self,
+        user: User,
+        payload: RawRecordBatchPromoteRequest,
+        *,
+        categorizer: Callable[[uuid.UUID], Awaitable[TransactionResponse]] | None = None,
+    ) -> RawRecordBatchPromoteResponse:
+        """Auto-promote extracted Gmail records matching owned accounts into ledger rows."""
+        if payload.default_account_id is not None:
+            default_acc = await self.account_repo.get_by_id_for_user(
+                payload.default_account_id,
+                user.id,
+                include_card=False,
+            )
+            if default_acc is None:
+                raise NotFoundError("Default financial account not found")
+
+        active_accounts = await self.account_repo.list_by_user(
+            user.id,
+            active_only=True,
+            include_card=True,
+        )
+        accounts_by_digits: dict[str, list[FinancialAccount]] = {}
+        for acc in active_accounts:
+            keys = {
+                self._extract_hint_digits(acc.masked_number),
+                self._extract_hint_digits(
+                    acc.credit_card.last_four_digits if acc.credit_card else None
+                ),
+            }
+            for key in keys:
+                if key:
+                    accounts_by_digits.setdefault(key, []).append(acc)
+
+        records = await self.raw_record_repo.list_pending_for_stage(
+            user.id,
+            processing_status=RecordProcessingStatus.EXTRACTED,
+            limit=payload.limit,
+        )
+
+        promoted_items: list[TransactionResponse] = []
+        unmatched_items: list[UnmatchedRawRecordSummary] = []
+        promoted = 0
+        skipped_existing = 0
+        needs_account_review = 0
+        duplicates_flagged = 0
+        skipped_incomplete = 0
+
+        for record in records:
+            extracted: dict[str, object] = dict(record.extracted_payload or {})
+            raw_amt = extracted.get("amount")
+            amount: Decimal | None = None
+            if raw_amt is not None:
+                try:
+                    parsed_amt = Decimal(str(raw_amt))
+                    if parsed_amt > Decimal("0"):
+                        amount = parsed_amt
+                except (InvalidOperation, ValueError):
+                    amount = None
+
+            raw_dir = extracted.get("direction")
+            direction: TransactionDirection | None = None
+            if isinstance(raw_dir, str):
+                try:
+                    direction = TransactionDirection(raw_dir.strip().lower())
+                except ValueError:
+                    direction = None
+
+            hint_digits = self._extract_hint_digits(extracted.get("account_hint"))
+            if amount is None or direction is None:
+                skipped_incomplete += 1
+                unmatched_items.append(
+                    UnmatchedRawRecordSummary(
+                        record_id=record.id,
+                        subject=record.subject,
+                        received_at=record.received_at,
+                        account_hint=hint_digits,
+                        amount=amount,
+                        reason="incomplete_extraction",
+                    )
+                )
+                continue
+
+            matched_account_id, hint_digits, match_issue = self._match_account_for_record(
+                record,
+                extracted,
+                accounts_by_digits,
+                active_accounts,
+                default_account_id=payload.default_account_id,
+                fallback_to_single_active=payload.fallback_to_single_active_account,
+            )
+            if matched_account_id is None:
+                needs_account_review += 1
+                unmatched_items.append(
+                    UnmatchedRawRecordSummary(
+                        record_id=record.id,
+                        subject=record.subject,
+                        received_at=record.received_at,
+                        account_hint=hint_digits,
+                        amount=amount,
+                        reason=match_issue or "missing_account_hint",
+                    )
+                )
+                continue
+
+            kind = self._parse_extracted_kind(extracted.get("kind"), direction)
+            payment_method = self._parse_extracted_payment_method(extracted.get("payment_method"))
+            promote_req = RawRecordTransactionCreate(
+                account_id=matched_account_id,
+                direction=direction,
+                kind=kind,
+                amount=amount,
+                payment_method=payment_method,
+                confirm_potential_duplicates=payload.confirm_potential_duplicates,
+            )
+            try:
+                created_res = await self.create_from_raw_record(user, record.id, promote_req)
+            except ConflictError:
+                duplicates_flagged += 1
+                unmatched_items.append(
+                    UnmatchedRawRecordSummary(
+                        record_id=record.id,
+                        subject=record.subject,
+                        received_at=record.received_at,
+                        account_hint=hint_digits,
+                        amount=amount,
+                        reason="potential_duplicate",
+                    )
+                )
+                continue
+
+            if not created_res.created:
+                skipped_existing += 1
+                continue
+
+            tx_out = created_res.transaction
+            if payload.auto_categorize and categorizer is not None:
+                tx_out = await categorizer(tx_out.id)
+
+            promoted += 1
+            promoted_items.append(tx_out)
+
+        return RawRecordBatchPromoteResponse(
+            scanned=len(records),
+            promoted=promoted,
+            skipped_existing=skipped_existing,
+            needs_account_review=needs_account_review,
+            duplicates_flagged=duplicates_flagged,
+            skipped_incomplete=skipped_incomplete,
+            transactions=promoted_items,
+            unmatched_records=unmatched_items,
+        )

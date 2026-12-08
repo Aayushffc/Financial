@@ -219,3 +219,21 @@ class DocumentQueryResponse(BaseModel):
     sufficient_evidence: bool = False
     used_citation_labels: list[str] = Field(default_factory=list)
     evidence_boundary_note: str
+
+
+class RagBatchPromoteRequest(BaseModel):
+    """Options for selectively promoting high-signal emails into searchable RAG documents."""
+
+    limit: int = Field(default=100, ge=1, le=500)
+    auto_index: bool = True
+
+
+class RagBatchPromoteResponse(BaseModel):
+    """Summary of selective batch promotion from synced Gmail records to RAG documents."""
+
+    scanned: int
+    promoted: int
+    unchanged: int
+    skipped_noise: int
+    embedded_chunks: int
+    documents: list[FinancialDocumentResponse] = Field(default_factory=list)

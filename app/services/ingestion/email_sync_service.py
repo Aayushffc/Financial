@@ -1,5 +1,6 @@
 """Gmail email synchronization service with job checkpoints, redaction, and recovery."""
 
+import asyncio
 import logging
 import re
 import uuid
@@ -572,6 +573,8 @@ class EmailSyncService:
 
             if not page_token:
                 break
+            if max_messages is None:
+                await asyncio.sleep(0.25)
 
         return (
             persisted,
@@ -662,6 +665,8 @@ class EmailSyncService:
 
             if not page_token:
                 break
+            if max_messages is None:
+                await asyncio.sleep(0.25)
 
         return (
             persisted,

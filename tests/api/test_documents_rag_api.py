@@ -452,3 +452,127 @@ async def test_document_intelligence_and_hybrid_search_api_flow(
             assert fake_llm.calls == 1
     finally:
         app.dependency_overrides.clear()
+
+
+
+@pytest.mark.asyncio
+async def test_promote_high_signal_documents_batch_skips_noise() -> None:
+    """Verify POST /documents/promote-batch selectively indexes high-signal emails into RAG."""
+    from collections.abc import Sequence
+
+    from app.api.dependencies import get_current_user
+    from app.api.v1.endpoints.documents import get_document_service
+    from app.models.raw_financial_record import (
+        EmailClassification,
+        RawFinancialRecord,
+        RawSourceType,
+        RecordProcessingStatus,
+    )
+
+    now = datetime.now(UTC)
+    user = User(
+        id=uuid.uuid4(),
+        email="ragbatch@example.com",
+        full_name="RAG Batch",
+        is_active=True,
+    )
+    store = _FakeDocStore()
+    fake_session: Any = _FakeSession()
+    fake_doc_repo: Any = _FakeDocRepo(store)
+    fake_chunk_repo: Any = _FakeChunkRepo(store)
+    embedder: Any = _DeterministicEmbedder()
+
+    rec_statement = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="stmt-email-1",
+        sender="statements@hdfcbank.net",
+        sender_email="statements@hdfcbank.net",
+        subject="Your Monthly Credit Card Fee Notice",
+        received_at=now,
+        raw_content=(
+            "Dear Customer, Annual Maintenance Charge Rs 500 + GST applies on your card "
+            "and late payment fee rules are updated in the statement summary."
+        ),
+        content_hash="r1" * 32,
+        classification=EmailClassification.STATEMENT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        created_at=now,
+        updated_at=now,
+    )
+    rec_otp = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="otp-email-1",
+        sender="noreply@bank.example",
+        sender_email="noreply@bank.example",
+        subject="Your OTP verification code",
+        received_at=now,
+        raw_content="Your one-time password OTP is 445566 to login.",
+        content_hash="r2" * 32,
+        classification=EmailClassification.OTHER,
+        processing_status=RecordProcessingStatus.CLASSIFIED,
+        created_at=now,
+        updated_at=now,
+    )
+
+    class _FakeRawRepoForRag:
+        def __init__(self, records: list[RawFinancialRecord]) -> None:
+            self.by_id = {r.id: r for r in records}
+
+        async def get_by_id_for_user(
+            self,
+            record_id: uuid.UUID,
+            user_id: uuid.UUID,
+            *,
+            include_attachments: bool = True,
+        ) -> RawFinancialRecord | None:
+            _ = include_attachments
+            rec = self.by_id.get(record_id)
+            return rec if rec and rec.user_id == user_id else None
+
+        async def list_for_rag_promotion(
+            self,
+            user_id: uuid.UUID,
+            *,
+            classifications: Sequence[EmailClassification],
+            limit: int = 100,
+        ) -> list[RawFinancialRecord]:
+            wanted = set(classifications)
+            rows = [
+                r
+                for r in self.by_id.values()
+                if r.user_id == user_id and r.classification in wanted
+            ]
+            return rows[:limit]
+
+    embed_svc = DocumentEmbeddingService(fake_session, embedding_client=embedder)
+    embed_svc.doc_repo = fake_doc_repo
+    embed_svc.chunk_repo = fake_chunk_repo
+
+    doc_svc = DocumentIntelligenceService(fake_session, embedding_service=embed_svc)
+    doc_svc.doc_repo = fake_doc_repo
+    doc_svc.chunk_repo = fake_chunk_repo
+    doc_svc.raw_record_repo = _FakeRawRepoForRag([rec_statement, rec_otp])  # type: ignore[assignment]
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_document_service] = lambda: doc_svc
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/api/v1/documents/promote-batch",
+                json={"limit": 50, "auto_index": True},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["scanned"] == 2
+            assert data["promoted"] == 1
+            assert data["skipped_noise"] == 1
+            assert data["embedded_chunks"] >= 1
+            assert len(data["documents"]) == 1
+            assert data["documents"][0]["title"] == "Your Monthly Credit Card Fee Notice"
+    finally:
+        app.dependency_overrides.clear()

@@ -289,40 +289,43 @@ class AccountService:
             if not digits:
                 continue
 
-            acc = buckets.get(digits)
-            if acc is None:
-                acc = _HintAccumulator(account_hint=digits, currency=user.default_currency)
-                buckets[digits] = acc
+            hint_acc = buckets.get(digits)
+            if hint_acc is None:
+                hint_acc = _HintAccumulator(account_hint=digits, currency=user.default_currency)
+                buckets[digits] = hint_acc
 
-            acc.record_count += 1
+            hint_acc.record_count += 1
             is_card = (
                 rec.classification == EmailClassification.CARD_ALERT
                 or payload.get("payment_method") == "credit_card"
                 or "credit card" in (rec.subject or "").lower()
             )
             if is_card:
-                acc.card_votes += 1
+                hint_acc.card_votes += 1
             else:
-                acc.bank_votes += 1
+                hint_acc.bank_votes += 1
 
-            if acc.institution is None:
-                acc.institution = _infer_institution(rec.sender_email or rec.sender, rec.subject)
+            if hint_acc.institution is None:
+                hint_acc.institution = _infer_institution(
+                    rec.sender_email or rec.sender,
+                    rec.subject,
+                )
 
             raw_curr = payload.get("currency")
             if isinstance(raw_curr, str) and len(raw_curr.strip()) == 3:
-                acc.currency = raw_curr.strip().upper()
+                hint_acc.currency = raw_curr.strip().upper()
 
-            if rec.subject and len(acc.sample_subjects) < 3:
+            if rec.subject and len(hint_acc.sample_subjects) < 3:
                 subj = rec.subject.strip()
-                if subj and subj not in acc.sample_subjects:
-                    acc.sample_subjects.append(subj)
+                if subj and subj not in hint_acc.sample_subjects:
+                    hint_acc.sample_subjects.append(subj)
 
-            if acc.latest_received_at is None or rec.received_at > acc.latest_received_at:
-                acc.latest_received_at = rec.received_at
+            if hint_acc.latest_received_at is None or rec.received_at > hint_acc.latest_received_at:
+                hint_acc.latest_received_at = rec.received_at
                 raw_bal = payload.get("available_balance")
                 if raw_bal is not None:
                     try:
-                        acc.latest_available_balance = Decimal(str(raw_bal))
+                        hint_acc.latest_available_balance = Decimal(str(raw_bal))
                     except (InvalidOperation, ValueError):
                         pass
 

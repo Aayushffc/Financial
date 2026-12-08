@@ -25,6 +25,8 @@ from app.schemas.normalization import (
     TransactionNormalizeRequest,
 )
 from app.schemas.transaction import (
+    RawRecordBatchPromoteRequest,
+    RawRecordBatchPromoteResponse,
     RawRecordTransactionCreate,
     TransactionCreate,
     TransactionCreateResponse,
@@ -167,6 +169,38 @@ async def create_transaction(
 ) -> TransactionCreateResponse:
     """Create a canonical transaction with initial provenance and duplicate hints."""
     return await service.create_transaction(current_user, payload)
+
+
+@router.post(
+    "/promote-batch",
+    response_model=RawRecordBatchPromoteResponse,
+    summary="Auto-promote extracted Gmail records matching user accounts into ledger transactions",
+)
+async def promote_extracted_records_batch(
+    payload: RawRecordBatchPromoteRequest,
+    current_user: CurrentUser,
+    service: TransactionServiceDep,
+    categorization_service: TxCategorizationServiceDep,
+) -> RawRecordBatchPromoteResponse:
+    """Promote clean extracted records linked via account_hint, skipping ambiguous ones."""
+
+    async def _categorize(tx_id: uuid.UUID) -> TransactionResponse:
+        res = await categorization_service.categorize_transaction(
+            current_user,
+            tx_id,
+            TransactionCategorizeApplyRequest(
+                overwrite=False,
+                use_llm_fallback=payload.use_llm_fallback,
+                resolve_merchant_first=True,
+            ),
+        )
+        return res.transaction
+
+    return await service.promote_extracted_records_batch(
+        current_user,
+        payload,
+        categorizer=_categorize if payload.auto_categorize else None,
+    )
 
 
 @router.post(

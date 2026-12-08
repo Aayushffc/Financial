@@ -404,6 +404,23 @@ class _FakeRawRecordRepo:
         rows.sort(key=lambda rec: rec.received_at, reverse=True)
         return rows[:limit]
 
+    async def list_pending_for_stage(
+        self,
+        user_id: uuid.UUID,
+        *,
+        processing_status: RecordProcessingStatus,
+        connection_id: uuid.UUID | None = None,
+        limit: int = 100,
+    ) -> list[RawFinancialRecord]:
+        _ = connection_id
+        rows = [
+            rec
+            for rec in self.store.raw_records.values()
+            if rec.user_id == user_id and rec.processing_status == processing_status
+        ]
+        rows.sort(key=lambda rec: rec.received_at)
+        return rows[:limit]
+
 
 def _build_services(store: _FakeLedgerStore) -> tuple[
     AccountService,
@@ -920,5 +937,146 @@ async def test_discover_account_hints_from_extracted_records() -> None:
             by_digits_after = {item["account_hint"]: item for item in after["items"]}
             assert by_digits_after["9876"]["already_linked"] is True
             assert by_digits_after["1234"]["already_linked"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+@pytest.mark.api
+async def test_promote_extracted_records_batch_matches_hints_and_flags_ambiguous() -> None:
+    """Verify POST /transactions/promote-batch matches account hints and queues unmatched."""
+    now = datetime.now(UTC)
+    store = _FakeLedgerStore()
+    account_svc, card_svc, tx_service, _ = _build_services(store)
+    user = User(
+        id=uuid.uuid4(),
+        email="batch-promote@example.com",
+        full_name="Batch Promote",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+
+    from app.models.credit_card import CardNetwork
+    from app.schemas.account import FinancialAccountCreate
+    from app.schemas.credit_card import CreditCardCreate
+
+    bank_acc = await account_svc.create_account(
+        user,
+        FinancialAccountCreate(
+            name="HDFC Savings",
+            account_type=AccountType.BANK,
+            masked_number="XX1234",
+            currency="INR",
+            current_balance=Decimal("10000.00"),
+        ),
+    )
+    card_res = await card_svc.create_credit_card(
+        user,
+        CreditCardCreate(
+            account_name="ICICI Card",
+            card_network=CardNetwork.VISA,
+            last_four_digits="9876",
+            credit_limit=Decimal("50000.00"),
+            statement_day=15,
+            payment_due_day=5,
+        ),
+    )
+
+    r_bank = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="gm-bank-1",
+        sender="alerts@hdfcbank.net",
+        subject="Rs 450 debited A/c XX1234 at Swiggy",
+        received_at=now - timedelta(hours=3),
+        content_hash="b1" * 32,
+        classification=EmailClassification.UPI_ALERT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        extracted_payload={
+            "amount": "450.00",
+            "direction": "debit",
+            "kind": "expense",
+            "payment_method": "upi",
+            "account_hint": "1234",
+            "merchant_name": "Swiggy",
+        },
+        created_at=now,
+        updated_at=now,
+    )
+    r_card = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="gm-card-1",
+        sender="cards@icicibank.com",
+        subject="INR 1200 spent on Card XX9876 at Amazon",
+        received_at=now - timedelta(hours=2),
+        content_hash="b2" * 32,
+        classification=EmailClassification.CARD_ALERT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        extracted_payload={
+            "amount": "1200.00",
+            "direction": "debit",
+            "kind": "expense",
+            "payment_method": "credit_card",
+            "account_hint": "9876",
+            "merchant_name": "Amazon",
+        },
+        created_at=now,
+        updated_at=now,
+    )
+    r_unknown = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="gm-unk-1",
+        sender="alerts@axisbank.com",
+        subject="INR 900 spent on Card XX5555",
+        received_at=now - timedelta(hours=1),
+        content_hash="b3" * 32,
+        classification=EmailClassification.CARD_ALERT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        extracted_payload={
+            "amount": "900.00",
+            "direction": "debit",
+            "kind": "expense",
+            "payment_method": "credit_card",
+            "account_hint": "5555",
+        },
+        created_at=now,
+        updated_at=now,
+    )
+    store.raw_records[r_bank.id] = r_bank
+    store.raw_records[r_card.id] = r_card
+    store.raw_records[r_unknown.id] = r_unknown
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_transaction_service] = lambda: tx_service
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.post(
+                "/api/v1/transactions/promote-batch",
+                json={"auto_categorize": False, "fallback_to_single_active_account": False},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["scanned"] == 3
+            assert data["promoted"] == 2
+            assert data["needs_account_review"] == 1
+            promoted_accs = {tx["account_id"] for tx in data["transactions"]}
+            assert promoted_accs == {str(bank_acc.id), str(card_res.account_id)}
+            assert r_bank.processing_status == RecordProcessingStatus.LINKED
+            assert r_card.processing_status == RecordProcessingStatus.LINKED
+            assert r_unknown.processing_status == RecordProcessingStatus.EXTRACTED
+            assert data["unmatched_records"][0]["account_hint"] == "5555"
+            assert data["unmatched_records"][0]["reason"] == "unmatched_account_hint"
     finally:
         app.dependency_overrides.clear()

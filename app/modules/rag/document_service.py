@@ -29,6 +29,8 @@ from app.modules.rag.schemas import (
     FinancialDocumentListResponse,
     FinancialDocumentResponse,
     PdfDocumentIngestRequest,
+    RagBatchPromoteRequest,
+    RagBatchPromoteResponse,
     TextDocumentIngestRequest,
 )
 from app.repositories.financial_document_repository import (
@@ -459,3 +461,51 @@ class DocumentIntelligenceService:
         if doc is None:
             raise NotFoundError("Financial document not found")
         return serialize_document(doc, include_chunks=True)
+
+    async def promote_high_signal_records_batch(
+        self,
+        user: User,
+        payload: RagBatchPromoteRequest,
+    ) -> RagBatchPromoteResponse:
+        """Selectively promote statements, bills, and invoices into indexed RAG documents."""
+        high_signal_classes = (
+            EmailClassification.STATEMENT,
+            EmailClassification.BILL_REMINDER,
+            EmailClassification.ORDER_RECEIPT,
+            EmailClassification.OTHER,
+        )
+        records = await self.raw_record_repo.list_for_rag_promotion(
+            user.id,
+            classifications=high_signal_classes,
+            limit=payload.limit,
+        )
+        promoted = 0
+        unchanged = 0
+        skipped_noise = 0
+        embedded_chunks = 0
+        docs: list[FinancialDocumentResponse] = []
+
+        for rec in records:
+            res = await self.ingest_raw_record(
+                user,
+                rec.id,
+                auto_index=payload.auto_index,
+            )
+            if res.skipped:
+                skipped_noise += 1
+            elif res.unchanged:
+                unchanged += 1
+            else:
+                promoted += 1
+                embedded_chunks += res.embedded_chunks
+                if res.document is not None:
+                    docs.append(res.document)
+
+        return RagBatchPromoteResponse(
+            scanned=len(records),
+            promoted=promoted,
+            unchanged=unchanged,
+            skipped_noise=skipped_noise,
+            embedded_chunks=embedded_chunks,
+            documents=docs,
+        )
