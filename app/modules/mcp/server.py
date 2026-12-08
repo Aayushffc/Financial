@@ -19,10 +19,10 @@ from app.repositories.user_repository import UserRepository
 SessionContextFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
 )
 
 
