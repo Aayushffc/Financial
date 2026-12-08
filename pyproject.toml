@@ -15,6 +15,7 @@ dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "langgraph>=0.3.0",
+    "mcp>=1.2.0",
     "pgvector>=0.3.6",
     "pydantic-settings>=2.6",
     "pypdf>=5.1",
@@ -60,7 +61,7 @@ extend-exclude = ["alembic/versions"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-third-party = ["alembic"]
+known-third-party = ["alembic", "mcp"]
 
 [tool.mypy]
 python_version = "3.13"

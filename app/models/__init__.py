@@ -1,5 +1,6 @@
 """SQLAlchemy ORM model registry."""
 
+from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.models.credit_card import CardNetwork, CreditCard
 from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachment
 from app.models.email_sync import EmailSync
@@ -50,6 +51,8 @@ from app.models.user import User
 
 __all__ = [
     "AccountType",
+    "AssistantConversation",
+    "AssistantMessage",
     "AttachmentProcessingStatus",
     "CardNetwork",
     "ConnectionProvider",
@@ -72,6 +75,7 @@ __all__ = [
     "MealContext",
     "Merchant",
     "MerchantAlias",
+    "MessageRole",
     "OAuthCredential",
     "PaymentMethod",
     "RawFinancialRecord",

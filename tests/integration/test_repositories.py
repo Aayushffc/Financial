@@ -3,6 +3,7 @@
 import json
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -12,8 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import settings
+from app.core.exceptions import NotFoundError
 from app.core.security import decrypt_secret, encrypt_secret
 from app.infra.llm.client import GroqLLMClient, LLMToolCompletion
+from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.models.credit_card import CardNetwork, CreditCard
 from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachment
 from app.models.financial_account import AccountType, FinancialAccount
@@ -45,9 +48,11 @@ from app.models.transaction_match import MatchStatus
 from app.models.transaction_source import TransactionSource, TransactionSourceType
 from app.models.transfer import TransferStatus, TransferType
 from app.models.user import User
-from app.modules.agent.schemas import AgentQuestionRequest
+from app.modules.agent.conversation_service import ConversationService
+from app.modules.agent.schemas import AgentQuestionRequest, ConversationChatRequest
 from app.modules.agent.service import FinancialAgentService
 from app.modules.ai_tools.registry import FinancialToolRegistry
+from app.modules.mcp.server import create_finsight_mcp_server
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
 from app.modules.rag.retrieval_service import DocumentRetrievalService
@@ -1443,3 +1448,155 @@ async def test_phase5_batch5_langgraph_agent_with_neon_sql_and_rag(
     assert ans.grounded is True
     assert len(ans.citations) >= 1
     assert ans.citations[0].section_type == "fee_information"
+
+
+@pytest.mark.integration
+async def test_phase5_batch6_7_conversations_pg_and_mcp_server(
+    db_session: AsyncSession,
+) -> None:
+    """Verify Neon persistent conversations, tenant composite FKs, and MCP tool calls."""
+    user_repo = UserRepository(db_session)
+    acct_repo = FinancialAccountRepository(db_session)
+    tx_repo = TransactionRepository(db_session)
+
+    user_a, _ = await user_repo.get_or_create_dev_user(
+        email=f"conv-a-{uuid.uuid4()}@example.com",
+        full_name="Conv User A",
+    )
+    user_b, _ = await user_repo.get_or_create_dev_user(
+        email=f"conv-b-{uuid.uuid4()}@example.com",
+        full_name="Conv User B",
+    )
+
+    acct = FinancialAccount(
+        user_id=user_a.id,
+        name="Axis Bank",
+        account_type=AccountType.BANK,
+        institution="Axis",
+        currency="INR",
+        current_balance=Decimal("70000.00"),
+        is_active=True,
+    )
+    await acct_repo.add(acct)
+    await tx_repo.add(
+        Transaction(
+            user_id=user_a.id,
+            account_id=acct.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("900.00"),
+            currency="INR",
+            occurred_at=datetime(2026, 3, 5, 11, 0, tzinfo=UTC),
+            merchant_name="BigBasket",
+            description="Weekly groceries",
+            category="Groceries",
+            payment_method=PaymentMethod.UPI,
+            status=TransactionStatus.POSTED,
+        )
+    )
+
+    class _ConvIntegrationLLM(GroqLLMClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="test-key")
+            self.step = 0
+
+        async def chat_with_tools(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            tool_choice: str | dict[str, Any] | None = "auto",
+            temperature: float = 0.0,
+        ) -> LLMToolCompletion:
+            _ = (tools, tool_choice, temperature)
+            self.step += 1
+            if self.step % 2 == 1:
+                tc = [
+                    {
+                        "id": f"call_{self.step}",
+                        "type": "function",
+                        "function": {
+                            "name": "get_spending_summary",
+                            "arguments": json.dumps(
+                                {
+                                    "start_at": "2026-03-01T00:00:00Z",
+                                    "end_at": "2026-03-31T23:59:59Z",
+                                    "category": "groceries",
+                                }
+                            ),
+                        },
+                    }
+                ]
+                return LLMToolCompletion(
+                    content=None,
+                    tool_calls=tc,
+                    raw_message={"role": "assistant", "tool_calls": tc},
+                )
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            payload = json.loads(tool_msgs[-1]["content"])
+            total = payload["data"]["by_currency"][0]["gross_expense"]
+            return LLMToolCompletion(
+                content=f"Groceries spend in March is INR {total}.",
+                tool_calls=[],
+                raw_message={"role": "assistant", "content": f"INR {total}"},
+            )
+
+    conv_svc = ConversationService(
+        db_session,
+        agent_service=FinancialAgentService(db_session, llm_client=_ConvIntegrationLLM()),
+    )
+    t1 = await conv_svc.chat(
+        user_a,
+        ConversationChatRequest(question="How much did I spend on groceries in March 2026?"),
+    )
+    assert t1.history_turns_used == 0
+    assert "900.00" in t1.assistant_message.content
+
+    t2 = await conv_svc.chat(
+        user_a,
+        ConversationChatRequest(
+            conversation_id=t1.conversation_id,
+            question="And what about that again?",
+        ),
+    )
+    assert t2.history_turns_used == 2
+    fetched = await conv_svc.get_conversation(user_a, t1.conversation_id)
+    assert len(fetched.messages) == 4
+    assert fetched.context_summary["turn_count"] == 2
+
+    # Tenant isolation on conversations & composite FK on assistant_messages
+    with pytest.raises(NotFoundError):
+        await conv_svc.get_conversation(user_b, t1.conversation_id)
+
+    async with db_session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await conv_svc.repo.add_message(
+                AssistantMessage(
+                    conversation_id=t1.conversation_id,
+                    user_id=user_b.id,
+                    role=MessageRole.USER,
+                    content="Cross tenant injection attempt",
+                )
+            )
+    assert isinstance(AssistantConversation, type)
+
+    # Batch 7 MCP server tool call backed by live Neon session
+    @asynccontextmanager
+    async def _db_ctx() -> AsyncGenerator[AsyncSession]:
+        yield db_session
+
+    mcp_server = create_finsight_mcp_server(
+        user_email=user_a.email,
+        session_factory=_db_ctx,
+    )
+    mcp_res = await mcp_server.call_tool(
+        "get_spending_summary",
+        {
+            "start_at": "2026-03-01T00:00:00Z",
+            "end_at": "2026-03-31T23:59:59Z",
+            "category": "groceries",
+        },
+    )
+    blocks = getattr(mcp_res, "content", [])
+    mcp_payload = json.loads(blocks[0].text)
+    assert mcp_payload["data"]["by_currency"][0]["gross_expense"] == "900.00"

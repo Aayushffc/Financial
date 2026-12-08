@@ -1,6 +1,8 @@
 """Application service orchestrating the LangGraph financial assistant."""
 
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +14,7 @@ from app.modules.agent.graph import (
     create_initial_agent_state,
     state_to_agent_response,
 )
+from app.modules.agent.prompts import detect_unresolved_followup
 from app.modules.agent.schemas import AgentAnswerResponse, AgentQuestionRequest
 from app.modules.ai_tools.registry import FinancialToolRegistry
 
@@ -36,9 +39,28 @@ class FinancialAgentService:
         user: User,
         payload: AgentQuestionRequest,
         *,
+        history_messages: Sequence[dict[str, Any]] | None = None,
+        context_summary: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> AgentAnswerResponse:
         """Run the LangGraph assistant workflow strictly scoped to ``user``."""
+        prior = list(history_messages) if history_messages else []
+        clarifications = detect_unresolved_followup(payload.question, prior)
+        if clarifications:
+            return AgentAnswerResponse(
+                question=payload.question.strip(),
+                answer=(
+                    "Could you clarify a bit more so I check the exact financial data?\n- "
+                    + "\n- ".join(clarifications)
+                ),
+                intent="general",
+                grounded=False,
+                confidence="low",
+                needs_clarification=True,
+                clarification_questions=clarifications,
+                generated_at=now or datetime.now(UTC),
+            )
+
         if not self.llm_client.is_configured:
             raise ExternalServiceError(
                 "Groq API key is required to run the financial AI assistant."
@@ -53,6 +75,8 @@ class FinancialAgentService:
         initial_state = create_initial_agent_state(
             question=payload.question,
             max_steps=payload.max_steps,
+            history_messages=prior,
+            context_summary=context_summary,
             now=now,
         )
         final_state = await graph.ainvoke(initial_state)

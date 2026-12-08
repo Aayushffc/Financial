@@ -1,7 +1,7 @@
 """LangGraph StateGraph orchestrating financial SQL tools, RAG evidence, and synthesis."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -302,6 +302,22 @@ def build_financial_agent_graph(
     return workflow.compile()
 
 
+def _extract_clarifications(raw_answer: str) -> tuple[str, bool, list[str]]:
+    """Strip explicit [CLARIFY] marker and extract concise follow-up questions if present."""
+    stripped = raw_answer.strip()
+    if not stripped.upper().startswith("[CLARIFY]"):
+        return stripped, False, []
+    cleaned = stripped[len("[CLARIFY]") :].strip()
+    questions = [
+        line.strip(" -*\t")
+        for line in cleaned.splitlines()
+        if "?" in line
+    ]
+    if not questions and "?" in cleaned:
+        questions = [cleaned]
+    return cleaned, True, questions[:3]
+
+
 def state_to_agent_response(
     final_state: Mapping[str, Any],
     *,
@@ -311,14 +327,18 @@ def state_to_agent_response(
     trace = list(final_state["trace"])
     warnings = list(final_state["warnings"])
     intent = _determine_intent(trace)
-    confidence = _compute_confidence(trace, warnings)
-    grounded = bool(trace) and any(item.success for item in trace)
+    raw_answer = str(final_state["final_answer"])
+    answer, needs_clarification, clarification_questions = _extract_clarifications(raw_answer)
+    confidence = "low" if needs_clarification else _compute_confidence(trace, warnings)
+    grounded = (not needs_clarification) and bool(trace) and any(item.success for item in trace)
     return AgentAnswerResponse(
         question=str(final_state["question"]),
-        answer=str(final_state["final_answer"]),
+        answer=answer,
         intent=intent,
         grounded=grounded,
         confidence=confidence,
+        needs_clarification=needs_clarification,
+        clarification_questions=clarification_questions,
         used_tools=list(final_state["used_tools"]),
         tool_calls_count=len(trace),
         sources=list(final_state["sources"]),
@@ -333,14 +353,18 @@ def create_initial_agent_state(
     *,
     question: str,
     max_steps: int,
+    history_messages: Sequence[dict[str, Any]] | None = None,
+    context_summary: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> AgentGraphState:
-    """Create initial LangGraph state with anchored system prompt and user question."""
-    system_prompt = build_agent_system_prompt(now=now)
+    """Create initial LangGraph state with anchored system prompt, history, and question."""
+    system_prompt = build_agent_system_prompt(now=now, context_summary=context_summary)
+    prior_turns = list(history_messages) if history_messages else []
     return AgentGraphState(
         question=question.strip(),
         messages=[
             {"role": "system", "content": system_prompt},
+            *prior_turns,
             {"role": "user", "content": question.strip()},
         ],
         step_count=0,

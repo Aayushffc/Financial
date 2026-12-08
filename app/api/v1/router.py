@@ -11,6 +11,7 @@ from app.api.v1.endpoints.documents import router as documents_router
 from app.api.v1.endpoints.health import router as health_router
 from app.api.v1.endpoints.ingestion import router as ingestion_router
 from app.api.v1.endpoints.integrations import router as integrations_router
+from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.merchants import router as merchants_router
 from app.api.v1.endpoints.recurring import router as recurring_router
 from app.api.v1.endpoints.statements import router as statements_router
@@ -79,6 +80,11 @@ api_v1_router.include_router(
     assistant_router,
     prefix="/assistant",
     tags=["assistant"],
+)
+api_v1_router.include_router(
+    mcp_router,
+    prefix="/mcp",
+    tags=["mcp"],
 )
 api_v1_router.include_router(
     integrations_router,

@@ -2,6 +2,7 @@
 
 from app.repositories.account_repository import FinancialAccountRepository
 from app.repositories.base import BaseRepository
+from app.repositories.conversation_repository import AssistantConversationRepository
 from app.repositories.credit_card_repository import CreditCardRepository
 from app.repositories.email_attachment_repository import EmailAttachmentRepository
 from app.repositories.email_sync_repository import EmailSyncRepository
@@ -25,6 +26,7 @@ from app.repositories.transfer_repository import TransferRepository
 from app.repositories.user_repository import UserRepository
 
 __all__ = [
+    "AssistantConversationRepository",
     "BaseRepository",
     "CreditCardRepository",
     "DocumentChunkRepository",
