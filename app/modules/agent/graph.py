@@ -9,6 +9,8 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_security import redact_sensitive_financial_text
+from app.core.config import settings
 from app.core.exceptions import AppError
 from app.infra.llm.client import GroqLLMClient
 from app.models.user import User
@@ -163,6 +165,32 @@ def build_financial_agent_graph(
             fn_raw = tc.get("function")
             fn_block: dict[str, Any] = fn_raw if isinstance(fn_raw, dict) else {}
             tool_name = str(fn_block.get("name") or "").strip()
+
+            if len(trace) >= settings.AI_MAX_TOOL_CALLS_PER_RUN:
+                limit_err = (
+                    f"Tool call budget exceeded (max {settings.AI_MAX_TOOL_CALLS_PER_RUN} per run)."
+                )
+                trace.append(
+                    AgentToolTraceItem(
+                        step=next_step,
+                        tool_name=tool_name or "unknown",
+                        data_source="unknown",
+                        arguments={},
+                        source_summary="Tool budget exceeded",
+                        success=False,
+                        error=limit_err,
+                    )
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name or "unknown",
+                        "content": json.dumps({"error": limit_err}),
+                    }
+                )
+                continue
+
             parsed_args, arg_error = _parse_tool_arguments(fn_block.get("arguments"))
 
             if not tool_name or arg_error is not None or parsed_args is None:
@@ -327,7 +355,7 @@ def state_to_agent_response(
     trace = list(final_state["trace"])
     warnings = list(final_state["warnings"])
     intent = _determine_intent(trace)
-    raw_answer = str(final_state["final_answer"])
+    raw_answer = redact_sensitive_financial_text(str(final_state["final_answer"]))
     answer, needs_clarification, clarification_questions = _extract_clarifications(raw_answer)
     confidence = "low" if needs_clarification else _compute_confidence(trace, warnings)
     grounded = (not needs_clarification) and bool(trace) and any(item.success for item in trace)

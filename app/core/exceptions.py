@@ -85,6 +85,13 @@ class ExternalServiceError(AppError):
     error_code = "external_service_error"
 
 
+class RateLimitExceededError(AppError):
+    """Raised when a user exceeds configured AI endpoint execution limits."""
+
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    error_code = "rate_limit_exceeded"
+
+
 class DatabaseError(AppError):
     """Raised when database connectivity or persistence fails."""
 

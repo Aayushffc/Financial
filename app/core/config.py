@@ -108,6 +108,12 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSIONS: int = 1536
     GEMINI_API_KEY: str | None = None
 
+    # AI Security, Rate Limits & Execution Budgets
+    AI_RATE_LIMIT_REQUESTS: int = 30
+    AI_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    AI_MAX_TOOL_CALLS_PER_RUN: int = 12
+    AI_REQUEST_TIMEOUT_SECONDS: float = 45.0
+
     # Locale Defaults
     DEFAULT_TIMEZONE: str = "Asia/Kolkata"
     DEFAULT_CURRENCY: str = "INR"

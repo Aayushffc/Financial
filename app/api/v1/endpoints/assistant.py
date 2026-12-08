@@ -1,11 +1,12 @@
 """API endpoints for Phase 5 Batches 5-6 LangGraph Financial Assistant & Conversations."""
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import CurrentUser, DbSession
+from app.core.ai_security import ai_metrics
 from app.modules.agent.conversation_service import ConversationService
 from app.modules.agent.schemas import (
     AgentAnswerResponse,
@@ -33,6 +34,16 @@ def get_conversation_service(session: DbSession) -> ConversationService:
 
 AgentServiceDep = Annotated[FinancialAgentService, Depends(get_agent_service)]
 ConversationServiceDep = Annotated[ConversationService, Depends(get_conversation_service)]
+
+
+@router.get(
+    "/metrics",
+    summary="Inspect live AI execution, latency, rate-limit, and safety metrics",
+)
+async def get_ai_observability_metrics(current_user: CurrentUser) -> dict[str, Any]:
+    """Return structured AI observability counters without leaking sensitive data."""
+    _ = current_user
+    return ai_metrics.snapshot()
 
 
 @router.post(

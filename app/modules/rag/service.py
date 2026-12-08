@@ -4,6 +4,11 @@ import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_security import (
+    ai_rate_limiter,
+    assert_safe_ai_input,
+    redact_sensitive_financial_text,
+)
 from app.core.exceptions import ExternalServiceError
 from app.infra.llm.client import GroqLLMClient
 from app.models.user import User
@@ -83,6 +88,8 @@ class FinancialRagService:
         payload: DocumentQueryRequest,
     ) -> DocumentQueryResponse:
         """Retrieve relevant evidence chunks with citations and optionally synthesize an answer."""
+        ai_rate_limiter.check_and_consume(user_id=user.id, scope="rag_query")
+        assert_safe_ai_input(payload.question, context="rag_query")
         search_res = await self.retrieval_service.search_documents(
             user,
             DocumentSearchRequest(
@@ -157,7 +164,7 @@ class FinancialRagService:
 
         raw_answer = parsed.get("answer")
         answer = (
-            raw_answer.strip()
+            redact_sensitive_financial_text(raw_answer.strip())
             if isinstance(raw_answer, str) and raw_answer.strip()
             else "Retrieved document excerpts were reviewed, but no grounded answer was returned."
         )

@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from app.api.dependencies import CurrentUser, DbSession
+from app.core.ai_security import ai_rate_limiter
 from app.modules.ai_tools.registry import FinancialToolRegistry
 from app.modules.ai_tools.schemas import (
     ToolCatalogResponse,
@@ -49,6 +50,7 @@ async def invoke_ai_tool(
     registry: ToolRegistryDep,
 ) -> ToolInvocationResult:
     """Validate tool arguments and run the requested tool under strict tenant isolation."""
+    ai_rate_limiter.check_and_consume(user_id=current_user.id, scope="ai_tools")
     return await registry.invoke(
         user=current_user,
         session=session,

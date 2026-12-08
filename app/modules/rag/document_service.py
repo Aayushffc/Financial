@@ -12,6 +12,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_security import redact_sensitive_financial_text
 from app.core.exceptions import DomainValidationError, NotFoundError
 from app.models.financial_document import (
     DocumentChunk,
@@ -36,9 +37,6 @@ from app.repositories.financial_document_repository import (
 )
 from app.repositories.raw_financial_record_repository import RawFinancialRecordRepository
 
-# Match long card/account PAN sequences (13-19 digits with optional separators) keeping last 4.
-_PAN_RE = re.compile(r"\b(?:\d[ -]?){9,15}(\d{4})\b")
-_CVV_RE = re.compile(r"\b(cvv|cvc)\s*[:=-]?\s*\d{3,4}\b", re.IGNORECASE)
 _OTP_SIGNAL_RE = re.compile(
     r"\b(?:otp|one[-\s]?time\s+password|verification\s+code|security\s+code|login\s+code)\b",
     re.IGNORECASE,
@@ -66,8 +64,7 @@ def is_otp_or_noise_text(title: str, text: str, *, classification: str | None = 
 def sanitize_document_text(raw_text: str) -> str:
     """Clean whitespace and mask sensitive card PAN/CVV tokens while preserving amounts & facts."""
     cleaned = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _PAN_RE.sub(lambda m: f"XXXX-XXXX-XXXX-{m.group(1)}", cleaned)
-    cleaned = _CVV_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", cleaned)
+    cleaned = redact_sensitive_financial_text(cleaned)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
     # Collapse >2 consecutive blank lines cleanly.
     normalized_lines: list[str] = []

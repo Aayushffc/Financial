@@ -8,6 +8,7 @@ from app.api.v1.endpoints.assistant import router as assistant_router
 from app.api.v1.endpoints.categories import router as categories_router
 from app.api.v1.endpoints.credit_cards import router as credit_cards_router
 from app.api.v1.endpoints.documents import router as documents_router
+from app.api.v1.endpoints.evaluation import router as evaluation_router
 from app.api.v1.endpoints.health import router as health_router
 from app.api.v1.endpoints.ingestion import router as ingestion_router
 from app.api.v1.endpoints.integrations import router as integrations_router
@@ -85,6 +86,11 @@ api_v1_router.include_router(
     mcp_router,
     prefix="/mcp",
     tags=["mcp"],
+)
+api_v1_router.include_router(
+    evaluation_router,
+    prefix="/evaluation",
+    tags=["evaluation"],
 )
 api_v1_router.include_router(
     integrations_router,
