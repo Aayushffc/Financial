@@ -9,6 +9,7 @@ from app.core.exceptions import ExternalServiceError
 from app.infra.llm.embeddings import GeminiEmbeddingClient
 from app.models.financial_document import DocumentChunk, FinancialDocument
 from app.models.user import User
+from app.modules.rag.reranking_service import RerankService
 from app.modules.rag.schemas import (
     DocumentSearchRequest,
     DocumentSearchResponse,
@@ -107,11 +108,13 @@ class DocumentRetrievalService:
         session: AsyncSession,
         *,
         embedding_client: GeminiEmbeddingClient | None = None,
+        rerank_service: RerankService | None = None,
     ) -> None:
-        """Initialize retrieval service with chunk repository and Gemini query embedder."""
+        """Initialize retrieval service with chunk repo, embedder, and reranker."""
         self.session = session
         self.chunk_repo = DocumentChunkRepository(session)
         self.embedding_client = embedding_client or GeminiEmbeddingClient()
+        self.rerank_service = rerank_service or RerankService()
 
     async def search_documents(
         self,
@@ -158,11 +161,12 @@ class DocumentRetrievalService:
                 end_at=payload.end_at,
             )
 
+        fusion_limit = candidate_pool if payload.rerank else payload.top_k
         if payload.mode == "semantic":
             fused = fuse_hybrid_results(
                 semantic_hits=semantic_hits,
                 keyword_hits=[],
-                top_k=payload.top_k,
+                top_k=fusion_limit,
                 semantic_weight=1.0,
                 keyword_weight=0.0,
             )
@@ -170,7 +174,7 @@ class DocumentRetrievalService:
             fused = fuse_hybrid_results(
                 semantic_hits=[],
                 keyword_hits=keyword_hits,
-                top_k=payload.top_k,
+                top_k=fusion_limit,
                 semantic_weight=0.0,
                 keyword_weight=1.0,
             )
@@ -178,12 +182,22 @@ class DocumentRetrievalService:
             fused = fuse_hybrid_results(
                 semantic_hits=semantic_hits,
                 keyword_hits=keyword_hits,
+                top_k=fusion_limit,
+            )
+
+        results = (
+            self.rerank_service.rerank(
+                query=payload.query,
+                chunks=fused,
                 top_k=payload.top_k,
             )
+            if payload.rerank
+            else fused[: payload.top_k]
+        )
 
         return DocumentSearchResponse(
             query=payload.query,
             mode=payload.mode,
-            total_hits=len(fused),
-            results=fused,
+            total_hits=len(results),
+            results=results,
         )

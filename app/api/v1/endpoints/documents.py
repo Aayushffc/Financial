@@ -11,6 +11,8 @@ from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
 from app.modules.rag.retrieval_service import DocumentRetrievalService
 from app.modules.rag.schemas import (
+    DocumentQueryRequest,
+    DocumentQueryResponse,
     DocumentSearchRequest,
     DocumentSearchResponse,
     EmbedDocumentRequest,
@@ -21,6 +23,7 @@ from app.modules.rag.schemas import (
     PdfDocumentIngestRequest,
     TextDocumentIngestRequest,
 )
+from app.modules.rag.service import FinancialRagService
 
 router = APIRouter()
 
@@ -41,9 +44,15 @@ def get_retrieval_service(session: DbSession) -> DocumentRetrievalService:
     return DocumentRetrievalService(session)
 
 
+def get_rag_service(session: DbSession) -> FinancialRagService:
+    """Provide a FinancialRagService bound to the active request DB session."""
+    return FinancialRagService(session)
+
+
 EmbeddingServiceDep = Annotated[DocumentEmbeddingService, Depends(get_embedding_service)]
 DocumentServiceDep = Annotated[DocumentIntelligenceService, Depends(get_document_service)]
 RetrievalServiceDep = Annotated[DocumentRetrievalService, Depends(get_retrieval_service)]
+RagServiceDep = Annotated[FinancialRagService, Depends(get_rag_service)]
 
 
 @router.get(
@@ -132,6 +141,20 @@ async def search_financial_documents(
 ) -> DocumentSearchResponse:
     """Retrieve matching chunks strictly isolated to the authenticated user."""
     return await service.search_documents(current_user, payload)
+
+
+@router.post(
+    "/query",
+    response_model=DocumentQueryResponse,
+    summary="Query financial documents with citations and optional grounded RAG answer",
+)
+async def query_financial_documents(
+    payload: DocumentQueryRequest,
+    current_user: CurrentUser,
+    service: RagServiceDep,
+) -> DocumentQueryResponse:
+    """Retrieve reranked evidence with page/section citations and optional LLM Q&A."""
+    return await service.query_documents(current_user, payload)
 
 
 @router.get(

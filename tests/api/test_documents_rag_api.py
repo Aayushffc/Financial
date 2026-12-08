@@ -12,6 +12,7 @@ from app.api.dependencies import get_current_user
 from app.api.v1.endpoints.documents import (
     get_document_service,
     get_embedding_service,
+    get_rag_service,
     get_retrieval_service,
 )
 from app.main import app
@@ -25,6 +26,33 @@ from app.models.user import User
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
 from app.modules.rag.retrieval_service import DocumentRetrievalService
+from app.modules.rag.service import FinancialRagService
+
+
+class _FakeLLMClient:
+    is_configured = True
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        _ = (system_prompt, user_prompt, temperature)
+        self.calls += 1
+        return {
+            "answer": (
+                "The HDFC statement states an annual maintenance charge of Rs 590 "
+                "applied on 15-Mar-2026 [C1]."
+            ),
+            "cited_labels": ["C1", "C99"],
+            "sufficient_evidence": True,
+            "ledger_disclaimer": None,
+        }
 
 
 class _FakeSession:
@@ -242,6 +270,13 @@ async def test_document_intelligence_and_hybrid_search_api_flow(
     retrieval_svc = DocumentRetrievalService(fake_session, embedding_client=embedder)
     retrieval_svc.chunk_repo = fake_chunk_repo
 
+    fake_llm: Any = _FakeLLMClient()
+    rag_svc = FinancialRagService(
+        fake_session,
+        retrieval_service=retrieval_svc,
+        llm_client=fake_llm,
+    )
+
     # Add a document owned by another user to verify strict tenant isolation on search.
     other_doc = _stamp(
         FinancialDocument(
@@ -296,6 +331,7 @@ async def test_document_intelligence_and_hybrid_search_api_flow(
     app.dependency_overrides[get_document_service] = lambda: doc_svc
     app.dependency_overrides[get_embedding_service] = lambda: embed_svc
     app.dependency_overrides[get_retrieval_service] = lambda: retrieval_svc
+    app.dependency_overrides[get_rag_service] = lambda: rag_svc
 
     try:
         async with AsyncClient(
@@ -354,6 +390,65 @@ async def test_document_intelligence_and_hybrid_search_api_flow(
             assert len(hits) >= 1
             assert hits[0]["section_type"] == "fee_information"
             assert hits[0]["document_id"] == doc_id
+            assert hits[0]["rerank_score"] is not None
             assert all(h["document_id"] != str(other_doc.id) for h in hits)
+
+            # 5. Batch 3 /query without answer synthesis returns citations + evidence only
+            ev_resp = await client.post(
+                "/api/v1/documents/query",
+                json={
+                    "question": "What does the statement say about annual maintenance charge?",
+                    "mode": "hybrid",
+                    "top_k": 4,
+                    "generate_answer": False,
+                },
+            )
+            assert ev_resp.status_code == 200
+            ev_data = ev_resp.json()
+            assert ev_data["answer"] is None
+            assert ev_data["answer_generated"] is False
+            assert ev_data["reranked"] is True
+            assert len(ev_data["citations"]) >= 1
+            assert ev_data["citations"][0]["citation_label"] == "C1"
+            assert ev_data["citations"][0]["section_type"] == "fee_information"
+            assert ev_data["citations"][0]["page_number"] == 1
+            assert fake_llm.calls == 0
+
+            # 6. Batch 3 /query with generate_answer=true synthesizes answer & filters C99
+            qa_resp = await client.post(
+                "/api/v1/documents/query",
+                json={
+                    "question": (
+                        "How much did I spend total and what annual maintenance charge applies?"
+                    ),
+                    "mode": "hybrid",
+                    "top_k": 4,
+                    "generate_answer": True,
+                },
+            )
+            assert qa_resp.status_code == 200
+            qa_data = qa_resp.json()
+            assert qa_data["answer_generated"] is True
+            assert qa_data["sufficient_evidence"] is True
+            assert qa_data["used_citation_labels"] == ["C1"]
+            assert "Rs 590" in qa_data["answer"]
+            assert "Ledger boundary notice" in qa_data["evidence_boundary_note"]
+            assert fake_llm.calls == 1
+
+            # 7. Batch 3 /query with no matching chunks returns honest insufficient_evidence=False
+            empty_resp = await client.post(
+                "/api/v1/documents/query",
+                json={
+                    "question": "unmatched_unicorn_token_xyz_12345",
+                    "mode": "keyword",
+                    "generate_answer": True,
+                },
+            )
+            assert empty_resp.status_code == 200
+            empty_data = empty_resp.json()
+            assert empty_data["answer_generated"] is True
+            assert empty_data["sufficient_evidence"] is False
+            assert empty_data["citations"] == []
+            assert fake_llm.calls == 1
     finally:
         app.dependency_overrides.clear()

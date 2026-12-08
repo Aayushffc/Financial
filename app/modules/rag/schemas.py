@@ -133,6 +133,7 @@ class DocumentSearchRequest(BaseModel):
     mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
     top_k: int = Field(default=6, ge=1, le=50)
     min_similarity: float = Field(default=0.25, ge=0.0, le=1.0)
+    rerank: bool = True
     document_ids: list[uuid.UUID] | None = None
     document_types: list[FinancialDocumentType] | None = None
     section_types: list[str] | None = None
@@ -158,6 +159,7 @@ class RetrievedChunk(BaseModel):
     semantic_score: float | None = None
     keyword_score: float | None = None
     hybrid_score: float
+    rerank_score: float | None = None
     chunk_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -168,3 +170,52 @@ class DocumentSearchResponse(BaseModel):
     mode: str
     total_hits: int
     results: list[RetrievedChunk]
+
+
+class DocumentCitation(BaseModel):
+    """Traceable citation linking an evidence snippet back to document page and section."""
+
+    citation_label: str
+    document_id: uuid.UUID
+    document_title: str
+    document_type: FinancialDocumentType
+    source_origin: DocumentSourceOrigin
+    document_date: datetime | None = None
+    chunk_id: uuid.UUID
+    chunk_index: int
+    section_type: str
+    page_number: int | None = None
+    excerpt: str
+    relevance_score: float
+
+
+class DocumentQueryRequest(BaseModel):
+    """Request for document retrieval, citations, and optional grounded Q&A synthesis."""
+
+    question: str = Field(min_length=1, max_length=1000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=6, ge=1, le=20)
+    min_similarity: float = Field(default=0.25, ge=0.0, le=1.0)
+    rerank: bool = True
+    generate_answer: bool = False
+    document_ids: list[uuid.UUID] | None = None
+    document_types: list[FinancialDocumentType] | None = None
+    section_types: list[str] | None = None
+    account_id: uuid.UUID | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class DocumentQueryResponse(BaseModel):
+    """Evidence-backed RAG response with citations and explicit ledger-boundary note."""
+
+    question: str
+    mode: str
+    reranked: bool
+    evidence: list[RetrievedChunk]
+    citations: list[DocumentCitation]
+    answer: str | None = None
+    answer_generated: bool = False
+    sufficient_evidence: bool = False
+    used_citation_labels: list[str] = Field(default_factory=list)
+    evidence_boundary_note: str

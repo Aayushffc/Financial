@@ -46,7 +46,12 @@ from app.models.user import User
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
 from app.modules.rag.retrieval_service import DocumentRetrievalService
-from app.modules.rag.schemas import DocumentSearchRequest, TextDocumentIngestRequest
+from app.modules.rag.schemas import (
+    DocumentQueryRequest,
+    DocumentSearchRequest,
+    TextDocumentIngestRequest,
+)
+from app.modules.rag.service import FinancialRagService
 from app.repositories import (
     CreditCardRepository,
     DocumentChunkRepository,
@@ -1087,6 +1092,26 @@ async def test_phase5_batch1_2_documents_pgvector_and_fts(
     assert hybrid.results[0].section_type == "fee_information"
     assert hybrid.results[0].semantic_score is not None
     assert hybrid.results[0].keyword_score is not None
+    assert hybrid.results[0].rerank_score is not None
+
+    # Batch 3 RAG citations + date filter directly on Neon pgvector + FTS
+    rag_svc = FinancialRagService(db_session, retrieval_service=retrieval_svc)
+    rag_res = await rag_svc.query_documents(
+        user_a,
+        DocumentQueryRequest(
+            question="What annual maintenance charge was applied?",
+            mode="hybrid",
+            document_types=[FinancialDocumentType.BANK_STATEMENT],
+            start_at=datetime(2026, 3, 1, tzinfo=UTC),
+            end_at=datetime(2026, 4, 1, tzinfo=UTC),
+            generate_answer=False,
+        ),
+    )
+    assert rag_res.sufficient_evidence is True
+    assert rag_res.answer_generated is False
+    assert rag_res.citations[0].citation_label == "C1"
+    assert rag_res.citations[0].section_type == "fee_information"
+    assert rag_res.citations[0].page_number == 1
 
     # Tenant isolation: User B receives zero hits and cannot insert chunks into User A's doc
     user_b_hits = await retrieval_svc.search_documents(
