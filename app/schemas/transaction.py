@@ -111,6 +111,34 @@ class TransactionCreate(BaseModel):
         return _normalize_currency(value)
 
 
+class RawRecordTransactionCreate(BaseModel):
+    """Reviewed transaction details to promote one extracted raw record."""
+
+    account_id: uuid.UUID
+    direction: TransactionDirection
+    kind: TransactionKind
+    amount: Decimal = Field(gt=Decimal("0"), max_digits=14, decimal_places=2)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    occurred_at: datetime | None = None
+    merchant_name: str | None = Field(default=None, max_length=160)
+    description: str | None = None
+    category: str | None = Field(default=None, max_length=64)
+    subcategory: str | None = Field(default=None, max_length=64)
+    meal_context: MealContext | None = None
+    payment_method: PaymentMethod
+    status: TransactionStatus = TransactionStatus.POSTED
+    notes: str | None = None
+    confirm_potential_duplicates: bool = False
+
+    @field_validator("currency")
+    @classmethod
+    def validate_currency(cls, value: str | None) -> str | None:
+        """Normalize an optional currency override."""
+        if value is None:
+            return None
+        return _normalize_currency(value)
+
+
 class TransactionUpdate(BaseModel):
     """Partial update payload for a canonical Transaction."""
 

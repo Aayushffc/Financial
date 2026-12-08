@@ -6,8 +6,13 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.financial_account import FinancialAccount
+from app.models.raw_financial_record import (
+    RawFinancialRecord,
+    RawSourceType,
+    RecordProcessingStatus,
+)
 from app.models.transaction import (
     Transaction,
     TransactionDirection,
@@ -23,6 +28,7 @@ from app.repositories.transaction_repository import (
     TransactionSourceRepository,
 )
 from app.schemas.transaction import (
+    RawRecordTransactionCreate,
     TransactionAccountSummary,
     TransactionCreate,
     TransactionCreateResponse,
@@ -110,10 +116,10 @@ class TransactionService:
         self,
         user_id: uuid.UUID,
         raw_financial_record_id: uuid.UUID | None,
-    ) -> None:
+    ) -> RawFinancialRecord | None:
         """Verify that an optional raw_financial_record_id belongs to ``user_id``."""
         if raw_financial_record_id is None:
-            return
+            return None
         raw_record = await self.raw_record_repo.get_by_id_for_user(
             raw_financial_record_id,
             user_id,
@@ -121,6 +127,140 @@ class TransactionService:
         )
         if raw_record is None:
             raise NotFoundError("Raw financial record not found")
+        return raw_record
+
+    async def create_from_raw_record(
+        self,
+        user: User,
+        raw_record_id: uuid.UUID,
+        payload: RawRecordTransactionCreate,
+    ) -> TransactionCreateResponse:
+        """Promote a reviewed Gmail extraction into a canonical ledger transaction."""
+        record = await self.raw_record_repo.get_by_id_for_user(
+            raw_record_id,
+            user.id,
+            include_attachments=False,
+        )
+        if record is None:
+            raise NotFoundError("Raw financial record not found")
+
+        source_ref = f"raw-record:{record.id}"
+        existing_source = await self.source_repo.get_by_user_source_ref(
+            user.id,
+            source_type=TransactionSourceType.GMAIL_EMAIL,
+            external_ref=source_ref,
+        )
+        if existing_source is not None:
+            existing_tx = await self.tx_repo.get_by_id_for_user(
+                existing_source.transaction_id,
+                user.id,
+                include_sources=True,
+                include_account=True,
+            )
+            if existing_tx is None:
+                raise NotFoundError("Linked transaction not found")
+            return TransactionCreateResponse(
+                transaction=_serialize_transaction(existing_tx),
+                created=False,
+                potential_duplicate_ids=[],
+            )
+
+        if record.source_type != RawSourceType.GMAIL:
+            raise BadRequestError("Only Gmail records can be promoted through this endpoint.")
+        if record.processing_status != RecordProcessingStatus.EXTRACTED:
+            raise ConflictError("Only extracted raw records can be promoted.")
+
+        account = await self.account_repo.get_by_id_for_user(
+            payload.account_id,
+            user.id,
+            include_card=False,
+        )
+        if account is None:
+            raise NotFoundError("Financial account not found")
+
+        extracted = record.extracted_payload or {}
+        occurred_at = payload.occurred_at or record.received_at
+        currency = (
+            payload.currency
+            or str(extracted.get("currency") or account.currency or user.default_currency)
+        )
+        merchant_name = (
+            payload.merchant_name
+            if "merchant_name" in payload.model_fields_set
+            else (
+                str(extracted["merchant_name"])
+                if extracted.get("merchant_name")
+                else None
+            )
+        )
+        description = payload.description or record.subject
+
+        potential_duplicates = await self.tx_repo.find_duplicate_candidates(
+            user.id,
+            amount=payload.amount,
+            occurred_at=occurred_at,
+            account_id=payload.account_id,
+        )
+        if potential_duplicates and not payload.confirm_potential_duplicates:
+            raise ConflictError(
+                "Similar transactions exist; review them before confirming this import.",
+                details={
+                    "potential_duplicate_ids": [
+                        str(transaction.id) for transaction in potential_duplicates
+                    ]
+                },
+            )
+
+        extracted_amount = extracted.get("amount")
+        source = TransactionSourceCreate(
+            source_type=TransactionSourceType.GMAIL_EMAIL,
+            external_ref=source_ref,
+            raw_financial_record_id=record.id,
+            raw_text=record.subject,
+            extracted_amount=(
+                Decimal(str(extracted_amount)) if extracted_amount is not None else None
+            ),
+            extracted_currency=(
+                str(extracted["currency"]) if extracted.get("currency") else None
+            ),
+            extracted_at=extracted.get("occurred_at") or record.received_at,
+            extracted_payment_method=(
+                str(extracted["payment_method"])
+                if extracted.get("payment_method")
+                else None
+            ),
+            extracted_account_hint=(
+                str(extracted["account_hint"]) if extracted.get("account_hint") else None
+            ),
+            reference_number=(
+                str(extracted["reference_number"])
+                if extracted.get("reference_number")
+                else None
+            ),
+            confidence=(
+                Decimal(str(extracted["confidence"]))
+                if extracted.get("confidence") is not None
+                else None
+            ),
+        )
+        transaction_payload = TransactionCreate(
+            account_id=payload.account_id,
+            direction=payload.direction,
+            kind=payload.kind,
+            amount=payload.amount,
+            currency=currency,
+            occurred_at=occurred_at,
+            merchant_name=merchant_name,
+            description=description,
+            category=payload.category,
+            subcategory=payload.subcategory,
+            meal_context=payload.meal_context,
+            payment_method=payload.payment_method,
+            status=payload.status,
+            notes=payload.notes,
+            source=source,
+        )
+        return await self.create_transaction(user, transaction_payload)
 
     async def create_transaction(
         self,
@@ -136,6 +276,7 @@ class TransactionService:
         if account is None:
             raise NotFoundError("Financial account not found")
 
+        raw_record: RawFinancialRecord | None = None
         if payload.source is not None:
             existing_source = await self.source_repo.get_by_user_source_ref(
                 user.id,
@@ -156,7 +297,7 @@ class TransactionService:
                     created=False,
                     potential_duplicate_ids=[],
                 )
-            await self._validate_raw_record(
+            raw_record = await self._validate_raw_record(
                 user.id,
                 payload.source.raw_financial_record_id,
             )
@@ -215,6 +356,9 @@ class TransactionService:
             )
 
         await self.source_repo.add(source)
+        if raw_record is not None:
+            raw_record.processing_status = RecordProcessingStatus.LINKED
+        await self.session.commit()
         serialized = _serialize_transaction(tx, account=account, sources=[source])
         return TransactionCreateResponse(
             transaction=serialized,

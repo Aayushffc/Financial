@@ -1,23 +1,83 @@
 """Application service for FinancialAccount CRUD and separated asset/liability summaries."""
 
+import re
 import uuid
-from decimal import Decimal
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError
 from app.models.financial_account import AccountType, FinancialAccount
+from app.models.raw_financial_record import EmailClassification
 from app.models.user import User
 from app.repositories.account_repository import FinancialAccountRepository
 from app.repositories.credit_card_repository import CreditCardRepository
+from app.repositories.raw_financial_record_repository import RawFinancialRecordRepository
 from app.schemas.account import (
     AccountBalanceSummaryResponse,
     CreditCardBrief,
+    DiscoveredAccountHint,
+    DiscoveredAccountHintsResponse,
     FinancialAccountCreate,
     FinancialAccountListResponse,
     FinancialAccountResponse,
     FinancialAccountUpdate,
 )
+
+_LAST4_RE = re.compile(r"(\d{4})\b")
+
+_INSTITUTION_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("hdfc", "HDFC Bank"),
+    ("icici", "ICICI Bank"),
+    ("sbi", "SBI"),
+    ("axis", "Axis Bank"),
+    ("kotak", "Kotak Mahindra Bank"),
+    ("amex", "American Express"),
+    ("american express", "American Express"),
+    ("idfc", "IDFC FIRST Bank"),
+    ("indusind", "IndusInd Bank"),
+    ("yesbank", "Yes Bank"),
+    ("yes bank", "Yes Bank"),
+    ("federal", "Federal Bank"),
+    ("citibank", "Citibank"),
+    ("hsbc", "HSBC"),
+    ("rbl", "RBL Bank"),
+    ("aubank", "AU Small Finance Bank"),
+)
+
+
+def _extract_last4(raw: str | None) -> str | None:
+    """Extract the trailing 4 digits from a masked account/card string."""
+    if not raw:
+        return None
+    match = _LAST4_RE.search(raw.strip())
+    return match.group(1) if match else None
+
+
+def _infer_institution(sender: str | None, subject: str | None) -> str | None:
+    """Infer bank or card issuer name from email sender and subject."""
+    haystack = f"{sender or ''} {subject or ''}".lower()
+    for needle, label in _INSTITUTION_PATTERNS:
+        if needle in haystack:
+            return label
+    return None
+
+
+@dataclass(slots=True)
+class _HintAccumulator:
+    """Internal aggregator for grouping extracted email account hints."""
+
+    account_hint: str
+    card_votes: int = 0
+    bank_votes: int = 0
+    institution: str | None = None
+    currency: str = "INR"
+    record_count: int = 0
+    sample_subjects: list[str] = field(default_factory=list)
+    latest_received_at: datetime | None = None
+    latest_available_balance: Decimal | None = None
 
 _LIQUID_ASSET_TYPES: tuple[AccountType, ...] = (
     AccountType.BANK,
@@ -59,6 +119,7 @@ class AccountService:
         self.session = session
         self.account_repo = FinancialAccountRepository(session)
         self.card_repo = CreditCardRepository(session)
+        self.raw_record_repo = RawFinancialRecordRepository(session)
 
     async def create_account(
         self,
@@ -197,4 +258,109 @@ class AccountService:
             total_available_credit=total_available_credit,
             net_position=net_position,
             active_account_count=len(active_accounts),
+        )
+
+    async def discover_account_hints(self, user: User) -> DiscoveredAccountHintsResponse:
+        """Group extracted email account/card hints to simplify onboarding and account linking."""
+        existing_accounts = await self.account_repo.list_by_user(
+            user.id,
+            active_only=False,
+            include_card=True,
+        )
+        matched_by_last4: dict[str, FinancialAccount] = {}
+        for acc in existing_accounts:
+            card_last4 = (
+                _extract_last4(acc.credit_card.last_four_digits)
+                if acc.credit_card is not None
+                else None
+            )
+            acc_last4 = _extract_last4(acc.masked_number)
+            for key in (card_last4, acc_last4):
+                if key and key not in matched_by_last4:
+                    matched_by_last4[key] = acc
+
+        records = await self.raw_record_repo.list_with_extracted_payload(user.id, limit=500)
+        buckets: dict[str, _HintAccumulator] = {}
+        for rec in records:
+            payload = rec.extracted_payload or {}
+            digits = _extract_last4(
+                str(payload.get("account_hint")) if payload.get("account_hint") else None
+            )
+            if not digits:
+                continue
+
+            acc = buckets.get(digits)
+            if acc is None:
+                acc = _HintAccumulator(account_hint=digits, currency=user.default_currency)
+                buckets[digits] = acc
+
+            acc.record_count += 1
+            is_card = (
+                rec.classification == EmailClassification.CARD_ALERT
+                or payload.get("payment_method") == "credit_card"
+                or "credit card" in (rec.subject or "").lower()
+            )
+            if is_card:
+                acc.card_votes += 1
+            else:
+                acc.bank_votes += 1
+
+            if acc.institution is None:
+                acc.institution = _infer_institution(rec.sender_email or rec.sender, rec.subject)
+
+            raw_curr = payload.get("currency")
+            if isinstance(raw_curr, str) and len(raw_curr.strip()) == 3:
+                acc.currency = raw_curr.strip().upper()
+
+            if rec.subject and len(acc.sample_subjects) < 3:
+                subj = rec.subject.strip()
+                if subj and subj not in acc.sample_subjects:
+                    acc.sample_subjects.append(subj)
+
+            if acc.latest_received_at is None or rec.received_at > acc.latest_received_at:
+                acc.latest_received_at = rec.received_at
+                raw_bal = payload.get("available_balance")
+                if raw_bal is not None:
+                    try:
+                        acc.latest_available_balance = Decimal(str(raw_bal))
+                    except (InvalidOperation, ValueError):
+                        pass
+
+        items: list[DiscoveredAccountHint] = []
+        for digits, bucket in buckets.items():
+            suggested_type = (
+                AccountType.CREDIT_CARD
+                if bucket.card_votes > bucket.bank_votes
+                else AccountType.BANK
+            )
+            inst_prefix = f"{bucket.institution} " if bucket.institution else ""
+            suggested_name = (
+                f"{inst_prefix}Card •••• {digits}".strip()
+                if suggested_type == AccountType.CREDIT_CARD
+                else f"{inst_prefix}XX{digits}".strip()
+            )
+            existing = matched_by_last4.get(digits)
+            items.append(
+                DiscoveredAccountHint(
+                    account_hint=digits,
+                    suggested_account_type=suggested_type,
+                    suggested_name=suggested_name,
+                    suggested_institution=bucket.institution,
+                    suggested_currency=bucket.currency,
+                    record_count=bucket.record_count,
+                    sample_subjects=bucket.sample_subjects,
+                    latest_received_at=bucket.latest_received_at,
+                    latest_available_balance=bucket.latest_available_balance,
+                    already_linked=existing is not None,
+                    matched_account_id=existing.id if existing is not None else None,
+                    matched_account_name=existing.name if existing is not None else None,
+                )
+            )
+
+        items.sort(key=lambda item: (item.already_linked, -item.record_count, item.account_hint))
+        unlinked_count = sum(1 for item in items if not item.already_linked)
+        return DiscoveredAccountHintsResponse(
+            items=items,
+            total=len(items),
+            unlinked_count=unlinked_count,
         )

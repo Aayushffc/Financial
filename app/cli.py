@@ -18,6 +18,7 @@ from alembic.config import Config as AlembicConfig
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.db.session import check_db_connection, dispose_engine
+from app.services.ingestion.gmail_sync_worker import run_worker_with_engine_cleanup
 
 logger = logging.getLogger("app.cli")
 
@@ -176,6 +177,16 @@ def _handle_db_current(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_worker(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_worker_with_engine_cleanup(
+            poll_interval=args.poll_interval,
+            once=args.once,
+        )
+    )
+    return 0
+
+
 def _handle_config_show(_args: argparse.Namespace) -> int:
     rows = [
         ("app_name", settings.APP_NAME),
@@ -213,6 +224,24 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=settings.PORT, help="Bind port.")
     serve_parser.add_argument("--reload", action="store_true", help="Enable auto-reload.")
     serve_parser.set_defaults(handler=_handle_serve)
+
+    # worker
+    worker_parser = subparsers.add_parser(
+        "worker",
+        help="Run the PostgreSQL-backed Gmail sync worker.",
+    )
+    worker_parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=2.0,
+        help="Seconds to wait when no queued job is available.",
+    )
+    worker_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process at most one available job and exit.",
+    )
+    worker_parser.set_defaults(handler=_handle_worker)
 
     # db
     db_parser = subparsers.add_parser("db", help="Database and Alembic migration commands.")

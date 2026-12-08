@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -107,6 +108,24 @@ class IngestionJob(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     cursor_before: Mapped[str | None] = mapped_column(String(64), nullable=True)
     cursor_after: Mapped[str | None] = mapped_column(String(64), nullable=True)
     page_token_checkpoint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    use_default_query: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true",
+    )
+    auto_process: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true",
+    )
+    use_llm_fallback: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+    )
     messages_discovered: Mapped[int] = mapped_column(
         Integer,
         nullable=False,

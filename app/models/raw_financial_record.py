@@ -65,6 +65,7 @@ class RecordProcessingStatus(StrEnum):
     FETCHED = "fetched"
     CLASSIFIED = "classified"
     EXTRACTED = "extracted"
+    LINKED = "linked"
     IGNORED = "ignored"
     FAILED = "failed"
 

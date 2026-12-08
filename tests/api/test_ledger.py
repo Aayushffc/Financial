@@ -15,8 +15,14 @@ from app.api.v1.endpoints.transactions import get_transaction_service
 from app.main import app
 from app.models.credit_card import CreditCard
 from app.models.financial_account import AccountType, FinancialAccount
-from app.models.raw_financial_record import RawFinancialRecord
+from app.models.raw_financial_record import (
+    EmailClassification,
+    RawFinancialRecord,
+    RawSourceType,
+    RecordProcessingStatus,
+)
 from app.models.transaction import (
+    PaymentMethod,
     Transaction,
     TransactionDirection,
     TransactionKind,
@@ -24,14 +30,18 @@ from app.models.transaction import (
 )
 from app.models.transaction_source import TransactionSource, TransactionSourceType
 from app.models.user import User
+from app.schemas.transaction import TransactionCreate
 from app.services.account_service import AccountService
 from app.services.credit_card_service import CreditCardService
 from app.services.transaction_service import TransactionService
 
 
 class _FakeSession:
+    def __init__(self) -> None:
+        self.commit_count = 0
+
     async def commit(self) -> None:
-        return None
+        self.commit_count += 1
 
     async def flush(self) -> None:
         return None
@@ -56,6 +66,39 @@ def _stamp_entity(entity: Any) -> Any:
         entity.created_at = now
     entity.updated_at = now
     return entity
+
+
+def _make_extracted_gmail_record(user_id: uuid.UUID) -> RawFinancialRecord:
+    now = datetime.now(UTC)
+    return RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id=f"gmail-{uuid.uuid4()}",
+        sender="alerts@example.com",
+        subject="INR 450 spent at Swiggy",
+        received_at=now,
+        raw_content="INR 450 debited via UPI to Swiggy",
+        content_hash=uuid.uuid4().hex,
+        is_redacted=True,
+        classification=EmailClassification.UPI_ALERT,
+        extracted_payload={
+            "amount": "450.00",
+            "currency": "INR",
+            "direction": "debit",
+            "kind": "expense",
+            "occurred_at": now.isoformat(),
+            "merchant_name": "Swiggy",
+            "payment_method": "upi",
+            "account_hint": "1234",
+            "reference_number": "UPI123456",
+            "confidence": 0.9,
+        },
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        retry_count=0,
+        created_at=now,
+        updated_at=now,
+    )
 
 
 class _FakeAccountRepo:
@@ -347,34 +390,51 @@ class _FakeRawRecordRepo:
             return None
         return rec
 
+    async def list_with_extracted_payload(
+        self,
+        user_id: uuid.UUID,
+        *,
+        limit: int = 500,
+    ) -> list[RawFinancialRecord]:
+        rows = [
+            rec
+            for rec in self.store.raw_records.values()
+            if rec.user_id == user_id and rec.extracted_payload is not None
+        ]
+        rows.sort(key=lambda rec: rec.received_at, reverse=True)
+        return rows[:limit]
+
 
 def _build_services(store: _FakeLedgerStore) -> tuple[
     AccountService,
     CreditCardService,
     TransactionService,
+    _FakeSession,
 ]:
-    fake_session: Any = _FakeSession()
+    fake_session = _FakeSession()
+    session: Any = fake_session
     acc_repo: Any = _FakeAccountRepo(store)
     card_repo: Any = _FakeCardRepo(store)
     tx_repo: Any = _FakeTransactionRepo(store)
     src_repo: Any = _FakeSourceRepo(store)
     raw_repo: Any = _FakeRawRecordRepo(store)
 
-    account_svc = AccountService(fake_session)
+    account_svc = AccountService(session)
     account_svc.account_repo = acc_repo
     account_svc.card_repo = card_repo
+    account_svc.raw_record_repo = raw_repo
 
-    card_svc = CreditCardService(fake_session)
+    card_svc = CreditCardService(session)
     card_svc.card_repo = card_repo
     card_svc.account_repo = acc_repo
 
-    tx_svc = TransactionService(fake_session)
+    tx_svc = TransactionService(session)
     tx_svc.tx_repo = tx_repo
     tx_svc.source_repo = src_repo
     tx_svc.account_repo = acc_repo
     tx_svc.raw_record_repo = raw_repo
 
-    return account_svc, card_svc, tx_svc
+    return account_svc, card_svc, tx_svc, fake_session
 
 
 @pytest.mark.asyncio
@@ -386,7 +446,7 @@ async def test_accounts_credit_cards_and_transactions_api_flow() -> None:
         is_active=True,
     )
     store = _FakeLedgerStore()
-    account_svc, card_svc, tx_svc = _build_services(store)
+    account_svc, card_svc, tx_svc, _ = _build_services(store)
 
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_account_service] = lambda: account_svc
@@ -596,5 +656,269 @@ async def test_accounts_credit_cards_and_transactions_api_flow() -> None:
 
             del_resp = await client.delete(f"/api/v1/transactions/{dup_tx_id}")
             assert del_resp.status_code == 204
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.api
+async def test_promote_extracted_gmail_record_creates_linked_transaction_idempotently() -> None:
+    now = datetime.now(UTC)
+    user = User(
+        id=uuid.uuid4(),
+        email="promotion@example.com",
+        full_name="Promotion User",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+    )
+    store = _FakeLedgerStore()
+    account = FinancialAccount(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        name="Everyday Bank",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("1000.00"),
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    record = _make_extracted_gmail_record(user.id)
+    store.accounts[account.id] = account
+    store.raw_records[record.id] = record
+    _, _, tx_service, fake_session = _build_services(store)
+    commits_before = fake_session.commit_count
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_transaction_service] = lambda: tx_service
+    payload = {
+        "account_id": str(account.id),
+        "amount": "450.00",
+        "direction": "debit",
+        "kind": "expense",
+        "payment_method": "upi",
+    }
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post(
+                f"/api/v1/transactions/from-raw-record/{record.id}",
+                json=payload,
+            )
+            assert response.status_code == 201
+            body = response.json()
+            transaction_id = body["transaction"]["id"]
+            assert body["created"] is True
+            assert body["transaction"]["amount"] == "450.00"
+            assert body["transaction"]["merchant_name"] == "Swiggy"
+            assert body["transaction"]["sources"][0]["raw_financial_record_id"] == str(record.id)
+            assert record.processing_status == RecordProcessingStatus.LINKED
+            assert fake_session.commit_count == commits_before + 1
+
+            replay = await client.post(
+                f"/api/v1/transactions/from-raw-record/{record.id}",
+                json=payload,
+            )
+            assert replay.status_code == 201
+            assert replay.json()["created"] is False
+            assert replay.json()["transaction"]["id"] == transaction_id
+            assert len(store.transactions) == 1
+            assert fake_session.commit_count == commits_before + 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.api
+async def test_promote_extracted_gmail_record_requires_duplicate_confirmation() -> None:
+    now = datetime.now(UTC)
+    user = User(
+        id=uuid.uuid4(),
+        email="promotion-duplicate@example.com",
+        full_name="Promotion Duplicate",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+    )
+    store = _FakeLedgerStore()
+    account = FinancialAccount(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        name="Everyday Bank",
+        account_type=AccountType.BANK,
+        currency="INR",
+        current_balance=Decimal("1000.00"),
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    record = _make_extracted_gmail_record(user.id)
+    store.accounts[account.id] = account
+    store.raw_records[record.id] = record
+    _, _, tx_service, fake_session = _build_services(store)
+    existing = await tx_service.create_transaction(
+        user,
+        TransactionCreate(
+            account_id=account.id,
+            direction=TransactionDirection.DEBIT,
+            kind=TransactionKind.EXPENSE,
+            amount=Decimal("450.00"),
+            currency="INR",
+            occurred_at=record.received_at,
+            payment_method=PaymentMethod.UPI,
+        ),
+    )
+    existing_id = existing.transaction.id
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_transaction_service] = lambda: tx_service
+    payload = {
+        "account_id": str(account.id),
+        "amount": "450.00",
+        "direction": "debit",
+        "kind": "expense",
+        "payment_method": "upi",
+    }
+    commits_before = fake_session.commit_count
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post(
+                f"/api/v1/transactions/from-raw-record/{record.id}",
+                json=payload,
+            )
+            assert response.status_code == 409
+            assert str(existing_id) in response.json()["error"]["details"][
+                "potential_duplicate_ids"
+            ]
+            assert len(store.transactions) == 1
+            assert record.processing_status == RecordProcessingStatus.EXTRACTED
+            assert fake_session.commit_count == commits_before
+
+            confirmed = await client.post(
+                f"/api/v1/transactions/from-raw-record/{record.id}",
+                json={**payload, "confirm_potential_duplicates": True},
+            )
+            assert confirmed.status_code == 201
+            assert confirmed.json()["created"] is True
+            assert str(existing_id) in confirmed.json()["potential_duplicate_ids"]
+            assert len(store.transactions) == 2
+            assert fake_session.commit_count == commits_before + 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+@pytest.mark.api
+async def test_discover_account_hints_from_extracted_records() -> None:
+    """Verify GET /accounts/discovered-hints groups email hints and tracks linked status."""
+    now = datetime.now(UTC)
+    store = _FakeLedgerStore()
+    account_svc, card_svc, _, _ = _build_services(store)
+    user = User(
+        id=uuid.uuid4(),
+        email="discover@example.com",
+        full_name="Discover User",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+
+    rec1 = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="msg-hdfc-1",
+        sender="alerts@hdfcbank.net",
+        sender_email="alerts@hdfcbank.net",
+        subject="INR 500 debited from A/c XX1234",
+        received_at=now,
+        content_hash="h1" * 32,
+        classification=EmailClassification.UPI_ALERT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        extracted_payload={
+            "account_hint": "1234",
+            "payment_method": "upi",
+            "currency": "INR",
+            "available_balance": "42500.50",
+        },
+        created_at=now,
+        updated_at=now,
+    )
+    rec2 = RawFinancialRecord(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        source_type=RawSourceType.GMAIL,
+        source_record_id="msg-icici-1",
+        sender="credit_cards@icicibank.com",
+        sender_email="credit_cards@icicibank.com",
+        subject="Transaction alert on ICICI Credit Card XX9876",
+        received_at=now - timedelta(hours=1),
+        content_hash="h2" * 32,
+        classification=EmailClassification.CARD_ALERT,
+        processing_status=RecordProcessingStatus.EXTRACTED,
+        extracted_payload={
+            "account_hint": "9876",
+            "payment_method": "credit_card",
+            "currency": "INR",
+        },
+        created_at=now,
+        updated_at=now,
+    )
+    store.raw_records[rec1.id] = rec1
+    store.raw_records[rec2.id] = rec2
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_account_service] = lambda: account_svc
+    app.dependency_overrides[get_credit_card_service] = lambda: card_svc
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get("/api/v1/accounts/discovered-hints")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["total"] == 2
+            assert data["unlinked_count"] == 2
+            by_digits = {item["account_hint"]: item for item in data["items"]}
+            assert by_digits["1234"]["suggested_account_type"] == "bank"
+            assert by_digits["1234"]["suggested_institution"] == "HDFC Bank"
+            assert Decimal(
+                str(by_digits["1234"]["latest_available_balance"])
+            ) == Decimal("42500.50")
+            assert by_digits["9876"]["suggested_account_type"] == "credit_card"
+            assert by_digits["9876"]["suggested_institution"] == "ICICI Bank"
+
+            # Create card ending in 9876 and confirm discovery updates already_linked
+            create_card = await client.post(
+                "/api/v1/credit-cards",
+                json={
+                    "account_name": "ICICI Amazon Pay",
+                    "institution": "ICICI Bank",
+                    "card_network": "visa",
+                    "last_four_digits": "9876",
+                    "credit_limit": "100000.00",
+                    "statement_day": 15,
+                    "payment_due_day": 5,
+                },
+            )
+            assert create_card.status_code == 201
+
+            resp_after = await client.get("/api/v1/accounts/discovered-hints")
+            assert resp_after.status_code == 200
+            after = resp_after.json()
+            assert after["unlinked_count"] == 1
+            by_digits_after = {item["account_hint"]: item for item in after["items"]}
+            assert by_digits_after["9876"]["already_linked"] is True
+            assert by_digits_after["1234"]["already_linked"] is False
     finally:
         app.dependency_overrides.clear()

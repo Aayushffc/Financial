@@ -10,7 +10,13 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import AppError, BadRequestError, NotFoundError, UnauthorizedError
+from app.core.exceptions import (
+    AppError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    UnauthorizedError,
+)
 from app.infra.gmail import (
     GmailClient,
     GmailHistoryExpiredError,
@@ -154,6 +160,64 @@ class EmailSyncService:
         self.classifier = EmailClassificationService(session)
         self.extractor = TransactionExtractionService(session, llm_client=llm_client)
 
+    async def enqueue_gmail_backfill(
+        self,
+        user: User,
+        *,
+        connection_id: uuid.UUID,
+        query: str | None = None,
+        lookback_days: int = 365,
+        use_default_query: bool = True,
+        auto_process: bool = True,
+        use_llm_fallback: bool = False,
+    ) -> IngestionJob:
+        """Create a durable full-history sync job for the database-backed worker."""
+        connection = await self.integration_service.get_connection(user, connection_id)
+        if connection.provider != ConnectionProvider.GMAIL:
+            raise BadRequestError("Email sync is only supported for Gmail connections.")
+
+        active_job = await self.job_repo.get_active_for_connection(connection.id)
+        if active_job is not None:
+            raise ConflictError(
+                "A Gmail sync job is already pending, running, or scheduled to retry."
+            )
+
+        sync_state = await self.sync_repo.get_or_create_for_connection(
+            user_id=user.id,
+            connection_id=connection.id,
+            initial_sync_lookback_days=lookback_days,
+            initial_history_id=connection.sync_cursor,
+        )
+        sync_state.initial_sync_lookback_days = lookback_days
+
+        search_query = (
+            query
+            if query is not None
+            else (
+                build_default_financial_query(lookback_days=lookback_days)
+                if use_default_query
+                else None
+            )
+        )
+        job = await self.job_repo.create_job(
+            user_id=user.id,
+            connection_id=connection.id,
+            email_sync_id=sync_state.id,
+            job_type=(
+                IngestionJobType.INITIAL_SYNC
+                if sync_state.initial_sync_completed_at is None
+                else IngestionJobType.MANUAL_SYNC
+            ),
+            search_query=search_query,
+            cursor_before=sync_state.last_history_id or connection.sync_cursor,
+        )
+        job.use_default_query = use_default_query
+        job.auto_process = auto_process
+        job.use_llm_fallback = use_llm_fallback
+        await self.session.commit()
+        await self.session.refresh(job)
+        return job
+
     async def sync_gmail_messages(
         self,
         user: User,
@@ -162,11 +226,12 @@ class EmailSyncService:
         query: str | None = None,
         lookback_days: int | None = None,
         use_default_query: bool = True,
-        max_messages: int = 50,
+        max_messages: int | None = 50,
         full_sync: bool = False,
         auto_process: bool = True,
         use_llm_fallback: bool = False,
         resume_job: IngestionJob | None = None,
+        collect_records: bool = True,
     ) -> GmailSyncResult:
         """Execute a Gmail sync job with job-owned page checkpoints and durable raw persistence."""
         connection = await self.integration_service.get_connection(user, connection_id)
@@ -213,7 +278,8 @@ class EmailSyncService:
 
         if resume_job is not None:
             job = resume_job
-            job.retry_count += 1
+            if job.status in {IngestionJobStatus.FAILED, IngestionJobStatus.PARTIAL_SUCCESS}:
+                job.retry_count += 1
         else:
             job_type = (
                 IngestionJobType.INCREMENTAL_SYNC
@@ -234,8 +300,15 @@ class EmailSyncService:
                 page_token_checkpoint=None,
             )
 
+        job.use_default_query = use_default_query
+        job.auto_process = auto_process
+        job.use_llm_fallback = use_llm_fallback
         await self.job_repo.mark_running(job)
         await self.session.commit()
+        job_id = job.id
+        user_id = user.id
+        connection_id = connection.id
+        starting_processed_count = job.messages_processed
 
         access_token, _ = await self.integration_service.get_valid_access_token(connection)
 
@@ -271,6 +344,7 @@ class EmailSyncService:
                         max_messages=max_messages,
                         auto_process=auto_process,
                         use_llm_fallback=use_llm_fallback,
+                        collect_records=collect_records,
                     )
                 except UnauthorizedError:
                     access_token, _ = await self.integration_service.get_valid_access_token(
@@ -295,6 +369,7 @@ class EmailSyncService:
                         max_messages=max_messages,
                         auto_process=auto_process,
                         use_llm_fallback=use_llm_fallback,
+                        collect_records=collect_records,
                     )
                 except GmailHistoryExpiredError:
                     logger.info(
@@ -326,6 +401,7 @@ class EmailSyncService:
                         max_messages=max_messages,
                         auto_process=auto_process,
                         use_llm_fallback=use_llm_fallback,
+                        collect_records=collect_records,
                     )
                 except UnauthorizedError:
                     access_token, _ = await self.integration_service.get_valid_access_token(
@@ -350,6 +426,7 @@ class EmailSyncService:
                         max_messages=max_messages,
                         auto_process=auto_process,
                         use_llm_fallback=use_llm_fallback,
+                        collect_records=collect_records,
                     )
 
             if highest_history is None:
@@ -381,7 +458,7 @@ class EmailSyncService:
             await self.session.rollback()
             error_code = exc.error_code if isinstance(exc, AppError) else "sync_error"
             error_details = exc.details if isinstance(exc, AppError) else None
-            failed_job = await self.job_repo.get_by_id_for_user(job.id, user.id)
+            failed_job = await self.job_repo.get_by_id_for_user(job_id, user_id)
             if failed_job is not None:
                 await self.job_repo.mark_failed(
                     failed_job,
@@ -390,8 +467,8 @@ class EmailSyncService:
                     error_details=error_details if isinstance(error_details, dict) else None,
                 )
             refreshed_conn = await self.integration_service.connection_repo.get_by_id_for_user(
-                connection.id,
-                user.id,
+                connection_id,
+                user_id,
             )
             if refreshed_conn is not None:
                 refreshed_conn.last_error = str(exc)
@@ -405,7 +482,7 @@ class EmailSyncService:
             connection_id=connection.id,
             sync_mode=sync_mode,
             search_query=applied_query,
-            fetched_count=len(persisted),
+            fetched_count=job.messages_processed - starting_processed_count,
             skipped_existing_count=skipped_existing_count,
             classified_count=classified_count,
             extracted_count=extracted_count,
@@ -424,9 +501,10 @@ class EmailSyncService:
         job: IngestionJob,
         access_token: str,
         start_history_id: str,
-        max_messages: int,
+        max_messages: int | None,
         auto_process: bool,
         use_llm_fallback: bool,
+        collect_records: bool,
     ) -> tuple[list[RawFinancialRecord], int, int, int, int, int, str | None]:
         persisted: list[RawFinancialRecord] = []
         seen_ids: set[str] = set()
@@ -437,9 +515,12 @@ class EmailSyncService:
         total_extracted = 0
         total_ignored = 0
         total_failed = 0
+        processed_count = 0
 
-        while len(persisted) < max_messages:
-            batch_limit = min(100, max_messages - len(persisted))
+        while max_messages is None or processed_count < max_messages:
+            batch_limit = (
+                100 if max_messages is None else min(100, max_messages - processed_count)
+            )
             ids, next_page, page_history = await self.gmail_client.list_history_message_ids(
                 access_token,
                 start_history_id=start_history_id,
@@ -468,7 +549,9 @@ class EmailSyncService:
                 use_llm_fallback=use_llm_fallback,
             )
             highest_history = latest_history_from_strings(highest_history, page_hist)
-            persisted.extend(page_records)
+            if collect_records:
+                persisted.extend(page_records)
+            processed_count += len(page_records)
             total_skipped += page_skipped
             total_classified += page_cls
             total_extracted += page_ext
@@ -509,9 +592,10 @@ class EmailSyncService:
         job: IngestionJob,
         access_token: str,
         list_query: str | None,
-        max_messages: int,
+        max_messages: int | None,
         auto_process: bool,
         use_llm_fallback: bool,
+        collect_records: bool,
     ) -> tuple[list[RawFinancialRecord], int, int, int, int, int, str | None]:
         persisted: list[RawFinancialRecord] = []
         seen_ids: set[str] = set()
@@ -522,9 +606,12 @@ class EmailSyncService:
         total_extracted = 0
         total_ignored = 0
         total_failed = 0
+        processed_count = 0
 
-        while len(persisted) < max_messages:
-            batch_limit = min(100, max_messages - len(persisted))
+        while max_messages is None or processed_count < max_messages:
+            batch_limit = (
+                100 if max_messages is None else min(100, max_messages - processed_count)
+            )
             ids, next_page = await self.gmail_client.list_message_ids(
                 access_token,
                 query=list_query,
@@ -552,7 +639,9 @@ class EmailSyncService:
                 use_llm_fallback=use_llm_fallback,
             )
             highest_history = latest_history_from_strings(highest_history, page_hist)
-            persisted.extend(page_records)
+            if collect_records:
+                persisted.extend(page_records)
+            processed_count += len(page_records)
             total_skipped += page_skipped
             total_classified += page_cls
             total_extracted += page_ext

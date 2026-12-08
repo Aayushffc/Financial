@@ -139,3 +139,23 @@ class RawFinancialRecordRepository(BaseRepository[RawFinancialRecord]):
             stmt = stmt.where(RawFinancialRecord.connection_id == connection_id)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+
+    async def list_with_extracted_payload(
+        self,
+        user_id: uuid.UUID,
+        *,
+        limit: int = 500,
+    ) -> list[RawFinancialRecord]:
+        """Fetch recent raw financial records carrying an extracted_payload for discovery."""
+        stmt = (
+            select(RawFinancialRecord)
+            .where(
+                RawFinancialRecord.user_id == user_id,
+                RawFinancialRecord.extracted_payload.is_not(None),
+            )
+            .order_by(RawFinancialRecord.received_at.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())

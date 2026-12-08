@@ -30,10 +30,12 @@ async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession]:
-    """Yield an async database session and roll back on unhandled errors."""
+    """Yield an async database session, committing clean writes and rolling back on errors."""
     async with async_session_factory() as session:
         try:
             yield session
+            if session.in_transaction():
+                await session.commit()
         except Exception:
             await session.rollback()
             raise

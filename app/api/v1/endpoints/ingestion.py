@@ -3,7 +3,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import CurrentUser, DbSession
 from app.models.ingestion_job import IngestionJobStatus
@@ -11,6 +11,7 @@ from app.models.raw_financial_record import EmailClassification, RecordProcessin
 from app.schemas.ingestion import (
     AttachmentInspectionResponse,
     EmailSyncStateResponse,
+    GmailBackfillRequest,
     GmailSyncRequest,
     GmailSyncSummaryResponse,
     IngestionJobListResponse,
@@ -94,6 +95,30 @@ async def sync_gmail(
         sync_cursor=result.sync_cursor,
         records=[RawFinancialRecordResponse.model_validate(row) for row in result.records],
     )
+
+
+@router.post(
+    "/gmail/sync/jobs",
+    response_model=IngestionJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue a full Gmail backfill",
+)
+async def enqueue_gmail_backfill(
+    payload: GmailBackfillRequest,
+    current_user: CurrentUser,
+    service: EmailSyncServiceDep,
+) -> IngestionJobResponse:
+    """Queue an unbounded Gmail history sync for the PostgreSQL-backed worker."""
+    job = await service.enqueue_gmail_backfill(
+        current_user,
+        connection_id=payload.connection_id,
+        query=payload.query,
+        lookback_days=payload.lookback_days,
+        use_default_query=payload.use_default_query,
+        auto_process=payload.auto_process,
+        use_llm_fallback=payload.use_llm_fallback,
+    )
+    return IngestionJobResponse.model_validate(job)
 
 
 @router.get(

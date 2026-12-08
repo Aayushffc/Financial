@@ -9,6 +9,7 @@ from app.api.dependencies import CurrentUser, DbSession
 from app.models.financial_account import AccountType
 from app.schemas.account import (
     AccountBalanceSummaryResponse,
+    DiscoveredAccountHintsResponse,
     FinancialAccountCreate,
     FinancialAccountListResponse,
     FinancialAccountResponse,
@@ -38,6 +39,19 @@ async def get_balance_summary(
 ) -> AccountBalanceSummaryResponse:
     """Return aggregated liquid balances and separate credit card outstanding/limits."""
     return await service.get_balance_summary(current_user)
+
+
+@router.get(
+    "/discovered-hints",
+    response_model=DiscoveredAccountHintsResponse,
+    summary="Discover unlinked bank/card hints from ingested Gmail records",
+)
+async def discover_account_hints(
+    current_user: CurrentUser,
+    service: AccountServiceDep,
+) -> DiscoveredAccountHintsResponse:
+    """Group account/card last-4 hints extracted from synced emails for quick account setup."""
+    return await service.discover_account_hints(current_user)
 
 
 @router.get(

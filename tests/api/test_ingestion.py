@@ -5,6 +5,7 @@ import io
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -871,3 +872,92 @@ async def test_initial_sync_runs_full_list_even_when_oauth_prepopulates_sync_cur
                 assert history_calls == 1
         finally:
             app.dependency_overrides.clear()
+
+
+@pytest.mark.api
+async def test_queue_gmail_backfill_returns_pollable_job() -> None:
+    """Queue a full backfill asynchronously and retrieve its persisted job status."""
+    now = datetime.now(UTC)
+    user = User(
+        id=uuid.uuid4(),
+        email="backfill@example.com",
+        full_name="Backfill User",
+        default_currency="INR",
+        timezone="Asia/Kolkata",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    connection_id = uuid.uuid4()
+    job = SimpleNamespace(
+        id=uuid.uuid4(),
+        connection_id=connection_id,
+        email_sync_id=uuid.uuid4(),
+        job_type=IngestionJobType.INITIAL_SYNC,
+        status=IngestionJobStatus.PENDING,
+        search_query="newer_than:365d ({debited credited transaction UPI})",
+        cursor_before=None,
+        cursor_after=None,
+        page_token_checkpoint=None,
+        use_default_query=True,
+        auto_process=True,
+        use_llm_fallback=False,
+        messages_discovered=0,
+        messages_processed=0,
+        messages_skipped=0,
+        messages_failed=0,
+        retry_count=0,
+        max_retries=3,
+        next_retry_at=None,
+        started_at=None,
+        completed_at=None,
+        error_code=None,
+        error_message=None,
+        error_details=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+    class _QueuedService:
+        received_options: dict[str, Any] | None = None
+
+        async def enqueue_gmail_backfill(
+            self,
+            current_user: User,
+            **options: Any,
+        ) -> SimpleNamespace:
+            assert current_user.id == user.id
+            self.received_options = options
+            return job
+
+        async def get_job(self, current_user: User, job_id: uuid.UUID) -> SimpleNamespace:
+            assert current_user.id == user.id
+            assert job_id == job.id
+            return job
+
+    service = _QueuedService()
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_email_sync_service] = lambda: service
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            queued = await client.post(
+                "/api/v1/ingestion/gmail/sync/jobs",
+                json={"connection_id": str(connection_id), "lookback_days": 365},
+            )
+            assert queued.status_code == 202
+            assert queued.json()["status"] == IngestionJobStatus.PENDING.value
+            assert queued.json()["messages_processed"] == 0
+            assert service.received_options is not None
+            assert service.received_options["lookback_days"] == 365
+            assert service.received_options["auto_process"] is True
+            assert service.received_options["use_llm_fallback"] is False
+
+            polled = await client.get(f"/api/v1/ingestion/jobs/{job.id}")
+            assert polled.status_code == 200
+            assert polled.json()["id"] == str(job.id)
+            assert polled.json()["status"] == IngestionJobStatus.PENDING.value
+    finally:
+        app.dependency_overrides.clear()

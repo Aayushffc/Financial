@@ -25,6 +25,7 @@ from app.schemas.normalization import (
     TransactionNormalizeRequest,
 )
 from app.schemas.transaction import (
+    RawRecordTransactionCreate,
     TransactionCreate,
     TransactionCreateResponse,
     TransactionListResponse,
@@ -166,6 +167,22 @@ async def create_transaction(
 ) -> TransactionCreateResponse:
     """Create a canonical transaction with initial provenance and duplicate hints."""
     return await service.create_transaction(current_user, payload)
+
+
+@router.post(
+    "/from-raw-record/{raw_record_id}",
+    response_model=TransactionCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a reviewed ledger transaction from an extracted Gmail record",
+)
+async def create_transaction_from_raw_record(
+    raw_record_id: uuid.UUID,
+    payload: RawRecordTransactionCreate,
+    current_user: CurrentUser,
+    service: TransactionServiceDep,
+) -> TransactionCreateResponse:
+    """Promote an extracted Gmail record after the user reviews and confirms its details."""
+    return await service.create_from_raw_record(current_user, raw_record_id, payload)
 
 
 @router.get(

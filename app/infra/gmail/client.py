@@ -203,7 +203,7 @@ class GmailClient:
         access_token: str,
         message_ids: Sequence[str],
         *,
-        concurrency: int = 5,
+        concurrency: int = 3,
         fmt: str = "full",
     ) -> list[dict[str, Any]]:
         """Fetch multiple Gmail messages with bounded concurrency."""
@@ -228,23 +228,70 @@ class GmailClient:
     ) -> dict[str, Any]:
         url = f"{GMAIL_API_BASE_URL}{path}"
         headers = {"Authorization": f"Bearer {access_token}"}
-        try:
-            async with self._client() as client:
-                response = await client.request(method, url, headers=headers, params=params)
-        except httpx.HTTPError as exc:
-            raise ExternalServiceError(
-                "Failed to communicate with Gmail API.",
-                details={"path": path, "reason": str(exc)},
-            ) from exc
+        max_rate_limit_retries = 3
+        response: httpx.Response | None = None
 
-        if response.status_code == 401:
-            raise UnauthorizedError("Gmail access token is expired or unauthorized.")
-        if response.status_code >= 400:
+        for attempt in range(max_rate_limit_retries + 1):
+            try:
+                async with self._client() as client:
+                    response = await client.request(method, url, headers=headers, params=params)
+            except httpx.HTTPError as exc:
+                raise ExternalServiceError(
+                    "Failed to communicate with Gmail API.",
+                    details={"path": path, "reason": str(exc)},
+                ) from exc
+
+            if response.status_code == 401:
+                raise UnauthorizedError("Gmail access token is expired or unauthorized.")
+
+            if response.status_code < 400:
+                break
+
+            err_message: str | None = None
+            err_reason: str | None = None
+            try:
+                err_payload = response.json()
+                if isinstance(err_payload, dict) and isinstance(err_payload.get("error"), dict):
+                    err_obj = err_payload["error"]
+                    if isinstance(err_obj.get("message"), str):
+                        err_message = err_obj["message"]
+                    errors_list = err_obj.get("errors")
+                    if (
+                        isinstance(errors_list, list)
+                        and errors_list
+                        and isinstance(errors_list[0], dict)
+                        and isinstance(errors_list[0].get("reason"), str)
+                    ):
+                        err_reason = errors_list[0]["reason"]
+            except ValueError:
+                err_payload = None
+
+            is_rate_limit = response.status_code == 429 or (
+                response.status_code == 403
+                and err_reason in {"rateLimitExceeded", "userRateLimitExceeded"}
+            )
+            if is_rate_limit and attempt < max_rate_limit_retries:
+                retry_after_raw = response.headers.get("Retry-After")
+                delay = 0.8 * (2**attempt)
+                if retry_after_raw:
+                    try:
+                        delay = min(max(float(retry_after_raw), 0.5), 10.0)
+                    except ValueError:
+                        pass
+                await asyncio.sleep(delay)
+                continue
+
+            details: dict[str, Any] = {"path": path, "status_code": response.status_code}
+            if err_reason:
+                details["gmail_error_reason"] = err_reason
+            if err_message:
+                details["gmail_error_message"] = err_message
             raise ExternalServiceError(
                 "Gmail API returned an error.",
-                details={"path": path, "status_code": response.status_code},
+                details=details,
             )
 
+        assert response is not None
         parsed = response.json()
         if not isinstance(parsed, dict):
             raise ExternalServiceError("Unexpected non-object response from Gmail API.")

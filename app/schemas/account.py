@@ -116,3 +116,28 @@ class AccountBalanceSummaryResponse(BaseModel):
     total_available_credit: Decimal
     net_position: Decimal
     active_account_count: int
+
+
+class DiscoveredAccountHint(BaseModel):
+    """Account or credit card hint discovered from ingested email extraction payloads."""
+
+    account_hint: str
+    suggested_account_type: AccountType
+    suggested_name: str
+    suggested_institution: str | None = None
+    suggested_currency: str = "INR"
+    record_count: int
+    sample_subjects: list[str] = Field(default_factory=list)
+    latest_received_at: datetime | None = None
+    latest_available_balance: Decimal | None = None
+    already_linked: bool = False
+    matched_account_id: uuid.UUID | None = None
+    matched_account_name: str | None = None
+
+
+class DiscoveredAccountHintsResponse(BaseModel):
+    """Grouped account/card candidates discovered from synced email records."""
+
+    items: list[DiscoveredAccountHint]
+    total: int
+    unlinked_count: int

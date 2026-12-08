@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.repositories.base import BaseRepository
@@ -91,6 +91,78 @@ class IngestionJobRepository(BaseRepository[IngestionJob]):
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_active_for_connection(self, connection_id: uuid.UUID) -> IngestionJob | None:
+        """Return a queued, running, or automatically retryable sync for a connection."""
+        stmt = (
+            select(IngestionJob)
+            .where(
+                IngestionJob.connection_id == connection_id,
+                or_(
+                    IngestionJob.status.in_(
+                        [IngestionJobStatus.PENDING, IngestionJobStatus.RUNNING]
+                    ),
+                    and_(
+                        IngestionJob.status == IngestionJobStatus.FAILED,
+                        IngestionJob.retry_count < IngestionJob.max_retries,
+                        IngestionJob.next_retry_at.is_not(None),
+                    ),
+                ),
+            )
+            .order_by(IngestionJob.created_at.desc())
+            .limit(1)
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def claim_next_sync_job(
+        self,
+        *,
+        stale_after: timedelta = timedelta(minutes=30),
+    ) -> IngestionJob | None:
+        """Atomically claim a queued/retryable Gmail sync or reclaim a stale worker lease."""
+        now = datetime.now(UTC)
+        stale_before = now - stale_after
+        stmt = (
+            select(IngestionJob)
+            .where(
+                IngestionJob.job_type.in_(
+                    [IngestionJobType.INITIAL_SYNC, IngestionJobType.MANUAL_SYNC]
+                ),
+                or_(
+                    IngestionJob.status == IngestionJobStatus.PENDING,
+                    and_(
+                        IngestionJob.status == IngestionJobStatus.FAILED,
+                        IngestionJob.retry_count < IngestionJob.max_retries,
+                        IngestionJob.next_retry_at <= now,
+                    ),
+                    and_(
+                        IngestionJob.status == IngestionJobStatus.RUNNING,
+                        IngestionJob.updated_at <= stale_before,
+                    ),
+                ),
+            )
+            .order_by(IngestionJob.created_at)
+            .with_for_update(skip_locked=True)
+            .limit(1)
+        )
+        result = await self.session.execute(stmt)
+        job = result.scalar_one_or_none()
+        if job is None:
+            return None
+
+        if job.status in {IngestionJobStatus.FAILED, IngestionJobStatus.RUNNING}:
+            if job.retry_count >= job.max_retries:
+                await self.mark_failed(
+                    job,
+                    error_code="worker_retry_limit",
+                    error_message="Worker stopped making progress after the retry limit.",
+                )
+                return None
+            job.retry_count += 1
+
+        await self.mark_running(job)
+        return job
 
     async def create_job(
         self,

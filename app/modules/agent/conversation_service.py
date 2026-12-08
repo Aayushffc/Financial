@@ -98,7 +98,9 @@ class ConversationService:
             context_summary={},
         )
         await self.repo.add(conv)
-        return _serialize_conversation(conv, messages=[])
+        result = _serialize_conversation(conv, messages=[])
+        await self.session.commit()
+        return result
 
     async def list_conversations(
         self,
@@ -153,7 +155,9 @@ class ConversationService:
         conv.is_archived = True
         await self.repo.flush()
         await self.repo.refresh(conv, attribute_names=["updated_at"])
-        return _serialize_conversation(conv)
+        result = _serialize_conversation(conv)
+        await self.session.commit()
+        return result
 
     async def chat(
         self,
@@ -245,7 +249,7 @@ class ConversationService:
         }
         await self.repo.flush()
 
-        return ConversationTurnResponse(
+        response = ConversationTurnResponse(
             conversation_id=conv.id,
             conversation_title=conv.title,
             history_turns_used=len(history_messages),
@@ -253,3 +257,5 @@ class ConversationService:
             assistant_message=_serialize_message(assistant_msg),
             agent_response=agent_resp,
         )
+        await self.session.commit()
+        return response

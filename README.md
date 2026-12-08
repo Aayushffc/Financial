@@ -69,6 +69,17 @@ A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & 
    uv run dev
    ```
 
+5. **Start the Gmail backfill worker in a second terminal**
+
+   ```bash
+   uv run finance worker
+   ```
+
+   Queue a full Gmail backfill with `POST /api/v1/ingestion/gmail/sync/jobs` and poll
+   `GET /api/v1/ingestion/jobs/{job_id}` for status and message counts. The backfill uses
+   the configured Gmail search query and continues through all matching pages; the existing
+   `POST /api/v1/ingestion/gmail/sync` endpoint remains synchronous and capped at 500 messages.
+
 ## Quality Checks
 
 ```bash

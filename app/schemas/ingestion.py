@@ -49,6 +49,20 @@ class GmailSyncRequest(BaseModel):
     )
 
 
+class GmailBackfillRequest(BaseModel):
+    """Parameters for queuing a full Gmail backfill handled by the worker."""
+
+    connection_id: uuid.UUID
+    query: str | None = Field(
+        default=None,
+        description="Optional Gmail search query; overrides the default financial query",
+    )
+    lookback_days: int = Field(default=365, ge=1, le=3650)
+    use_default_query: bool = True
+    auto_process: bool = True
+    use_llm_fallback: bool = False
+
+
 class RecordStageRunRequest(BaseModel):
     """Parameters for running classification, extraction, or retry on raw records."""
 
@@ -162,6 +176,9 @@ class IngestionJobResponse(BaseModel):
     cursor_before: str | None = None
     cursor_after: str | None = None
     page_token_checkpoint: str | None = None
+    use_default_query: bool
+    auto_process: bool
+    use_llm_fallback: bool
     messages_discovered: int
     messages_processed: int
     messages_skipped: int
@@ -173,6 +190,7 @@ class IngestionJobResponse(BaseModel):
     completed_at: datetime | None = None
     error_code: str | None = None
     error_message: str | None = None
+    error_details: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
 
