@@ -164,6 +164,9 @@ class _MetricsState:
     clarifications_requested: int = 0
     timeouts_or_errors: int = 0
     cumulative_latency_ms: float = 0.0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_tokens: int = 0
     tool_counts: dict[str, int] = field(default_factory=dict)
     intent_counts: dict[str, int] = field(default_factory=dict)
     last_updated_at: datetime | None = None
@@ -203,6 +206,9 @@ class AIExecutionMetricsRecorder:
         tool_failures_count: int,
         needs_clarification: bool,
         duration_ms: float,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int = 0,
     ) -> None:
         """Record metrics for a completed FinSight AI agent run."""
         with self._lock:
@@ -210,6 +216,9 @@ class AIExecutionMetricsRecorder:
             self._state.total_tool_calls += tool_calls_count
             self._state.tool_failures += tool_failures_count
             self._state.cumulative_latency_ms += duration_ms
+            self._state.total_input_tokens += max(input_tokens, 0)
+            self._state.total_output_tokens += max(output_tokens, 0)
+            self._state.total_tokens += max(total_tokens, 0)
             if needs_clarification:
                 self._state.clarifications_requested += 1
             self._state.intent_counts[intent] = self._state.intent_counts.get(intent, 0) + 1
@@ -231,6 +240,9 @@ class AIExecutionMetricsRecorder:
                 "clarifications_requested": self._state.clarifications_requested,
                 "timeouts_or_errors": self._state.timeouts_or_errors,
                 "mean_latency_ms": mean_latency,
+                "total_input_tokens": self._state.total_input_tokens,
+                "total_output_tokens": self._state.total_output_tokens,
+                "total_tokens": self._state.total_tokens,
                 "intent_counts": dict(self._state.intent_counts),
                 "tool_counts": dict(self._state.tool_counts),
                 "last_updated_at": (

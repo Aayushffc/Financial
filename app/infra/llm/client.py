@@ -16,6 +16,15 @@ GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
 @dataclass(frozen=True, slots=True)
+class LLMTokenUsage:
+    """Token accounting metadata returned by an LLM chat completion."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class LLMToolCompletion:
     """Structured message returned by Groq chat completions with optional tool calls."""
 
@@ -23,6 +32,7 @@ class LLMToolCompletion:
     tool_calls: list[dict[str, Any]]
     raw_message: dict[str, Any]
     finish_reason: str | None = None
+    usage: LLMTokenUsage = LLMTokenUsage()
 
 
 class GroqLLMClient:
@@ -54,8 +64,11 @@ class GroqLLMClient:
         async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
             yield client
 
-    async def _post_completion(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
-        """Execute a Groq Chat Completions request and return (first_message, finish_reason)."""
+    async def _post_completion(
+        self,
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None, LLMTokenUsage]:
+        """Execute a Groq Chat Completions request and return (message, finish_reason, usage)."""
         if not self.api_key:
             raise ExternalServiceError("Groq API key is not configured.")
 
@@ -93,7 +106,20 @@ class GroqLLMClient:
 
         finish_raw = choices[0].get("finish_reason")
         finish_reason = finish_raw if isinstance(finish_raw, str) else None
-        return message, finish_reason
+
+        usage_raw = body.get("usage") if isinstance(body, dict) else None
+        if isinstance(usage_raw, dict):
+            in_tok = int(usage_raw.get("prompt_tokens") or 0)
+            out_tok = int(usage_raw.get("completion_tokens") or 0)
+            tot_tok = int(usage_raw.get("total_tokens") or (in_tok + out_tok))
+            usage = LLMTokenUsage(
+                input_tokens=max(in_tok, 0),
+                output_tokens=max(out_tok, 0),
+                total_tokens=max(tot_tok, 0),
+            )
+        else:
+            usage = LLMTokenUsage()
+        return message, finish_reason, usage
 
     async def complete_json(
         self,
@@ -112,7 +138,7 @@ class GroqLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        message, _ = await self._post_completion(payload)
+        message, _, _ = await self._post_completion(payload)
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise ExternalServiceError("Groq response message content was empty.")
@@ -146,7 +172,7 @@ class GroqLLMClient:
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
-        message, finish_reason = await self._post_completion(payload)
+        message, finish_reason, usage = await self._post_completion(payload)
         raw_content = message.get("content")
         content = (
             raw_content.strip()
@@ -175,4 +201,5 @@ class GroqLLMClient:
             tool_calls=tool_calls,
             raw_message=assistant_msg,
             finish_reason=finish_reason,
+            usage=usage,
         )

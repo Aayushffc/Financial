@@ -55,7 +55,7 @@ _ACCOUNT_HINT_RE = re.compile(
     r"(?:a/c|acct|account|card)\s*(?:no\.?|number|ending(?:\s+with)?|xx+|\*+)?\s*[*xX-]*(\d{4})\b",
     re.IGNORECASE,
 )
-_MASKED_DIGITS_RE = re.compile(r"(?:xx|\*+)(\d{4})\b", re.IGNORECASE)
+_MASKED_DIGITS_RE = re.compile(r"(?:^|(?<=[\s:(/\-.]))(?:xx+|\*{2,})-?(\d{4})\b", re.IGNORECASE)
 _REF_RE = re.compile(
     r"(?:upi\s*ref(?:\s*no\.?)?|utr|rrn|ref(?:erence)?\s*(?:no\.?|id)?|txn\s*id)"
     r"[:\s#-]*([A-Za-z0-9]{6,32})",

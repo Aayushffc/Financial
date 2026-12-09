@@ -49,6 +49,9 @@ def _serialize_message(msg: AssistantMessage) -> ConversationMessageResponse:
         citations=list(msg.citations or []),
         warnings=list(msg.warnings or []),
         trace=list(msg.trace or []),
+        input_tokens=msg.input_tokens or 0,
+        output_tokens=msg.output_tokens or 0,
+        total_tokens=msg.total_tokens or 0,
         created_at=msg.created_at,
     )
 
@@ -235,6 +238,9 @@ class ConversationService:
             citations=[cit.model_dump(mode="json") for cit in agent_resp.citations],
             warnings=agent_resp.warnings,
             trace=[item.model_dump(mode="json") for item in agent_resp.trace],
+            input_tokens=agent_resp.token_usage.input_tokens,
+            output_tokens=agent_resp.token_usage.output_tokens,
+            total_tokens=agent_resp.token_usage.total_tokens,
         )
         await self.repo.add_message(assistant_msg)
 

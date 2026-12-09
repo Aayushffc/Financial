@@ -31,6 +31,14 @@ class AgentToolTraceItem(BaseModel):
     error: str | None = None
 
 
+class TokenUsageSummary(BaseModel):
+    """Input, output, and total LLM token usage across an agent run."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+
+
 class AgentAnswerResponse(BaseModel):
     """Grounded assistant answer combining SQL ledger facts and document RAG citations."""
 
@@ -47,6 +55,7 @@ class AgentAnswerResponse(BaseModel):
     citations: list[DocumentCitation] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace: list[AgentToolTraceItem] = Field(default_factory=list)
+    token_usage: TokenUsageSummary = Field(default_factory=TokenUsageSummary)
     generated_at: datetime
 
 
@@ -75,6 +84,9 @@ class ConversationMessageResponse(BaseModel):
     citations: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     trace: list[dict[str, Any]] = Field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
     created_at: datetime
 
 

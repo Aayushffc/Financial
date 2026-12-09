@@ -237,3 +237,40 @@ class RagBatchPromoteResponse(BaseModel):
     skipped_noise: int
     embedded_chunks: int
     documents: list[FinancialDocumentResponse] = Field(default_factory=list)
+
+
+class EmailAttachmentDocumentItem(BaseModel):
+    """Synced email attachment entry eligible for on-demand in-memory RAG indexing."""
+
+    id: uuid.UUID
+    raw_financial_record_id: uuid.UUID
+    filename: str
+    mime_type: str
+    file_size: int
+    is_password_protected: bool
+    password_hint: str | None = None
+    processing_status: str
+    error_message: str | None = None
+    email_subject: str | None = None
+    email_sender: str | None = None
+    email_classification: str | None = None
+    received_at: datetime | None = None
+    created_at: datetime
+
+
+class EmailAttachmentDocumentListResponse(BaseModel):
+    """Paginated list of synced email attachments."""
+
+    items: list[EmailAttachmentDocumentItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class EmailAttachmentIngestRequest(BaseModel):
+    """Options for fetching a Gmail attachment in memory and indexing it for RAG."""
+
+    password: str | None = None
+    account_id: uuid.UUID | None = None
+    document_type: FinancialDocumentType | None = None
+    auto_index: bool = True

@@ -58,6 +58,12 @@ _ORDER_RE = re.compile(
     r"\b(?:order confirmed|order placed|tax invoice|payment receipt|your order)\b",
     re.IGNORECASE,
 )
+_PROMO_NEWSLETTER_RE = re.compile(
+    r"\b(?:unsubscribe|view in browser|manage (?:email )?preferences|"
+    r"split bills|try paytm|refer\s*(?:&|and)\s*earn|webinar|"
+    r"promo code|month-end valuation|mutual fund|retrenchment)\b",
+    re.IGNORECASE,
+)
 
 _KNOWN_FINANCIAL_DOMAINS = (
     "hdfcbank",
@@ -114,6 +120,17 @@ def classify_email_content(
         name.lower().endswith(".pdf") for name in attachment_names
     )
 
+    if (
+        _PROMO_NEWSLETTER_RE.search(combined)
+        and not pdf_attached
+        and not (has_tx_verb and has_amount)
+    ):
+        return ClassificationResult(
+            classification=EmailClassification.IGNORED,
+            confidence=Decimal("0.920"),
+            reason="promotional_or_newsletter",
+        )
+
     if _STATEMENT_RE.search(combined):
         conf = Decimal("0.960") if pdf_attached else Decimal("0.900")
         return ClassificationResult(
@@ -143,14 +160,14 @@ def classify_email_content(
             reason="bill_due_keywords",
         )
 
-    if _CARD_RE.search(combined) and (has_tx_verb or has_amount):
+    if _CARD_RE.search(combined) and (has_tx_verb or (has_amount and known_sender)):
         return ClassificationResult(
             classification=EmailClassification.CARD_ALERT,
             confidence=Decimal("0.920") if known_sender else Decimal("0.850"),
             reason="credit_card_transaction_keywords",
         )
 
-    if _UPI_RE.search(combined) and (has_tx_verb or has_amount):
+    if _UPI_RE.search(combined) and has_tx_verb and has_amount:
         return ClassificationResult(
             classification=EmailClassification.UPI_ALERT,
             confidence=Decimal("0.900") if known_sender else Decimal("0.840"),

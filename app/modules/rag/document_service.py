@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_security import redact_sensitive_financial_text
 from app.core.exceptions import DomainValidationError, NotFoundError
+from app.infra.gmail import GmailClient
+from app.models.email_attachment import AttachmentProcessingStatus, EmailAttachment
 from app.models.financial_document import (
     DocumentChunk,
     DocumentIndexingStatus,
@@ -25,6 +27,9 @@ from app.models.raw_financial_record import EmailClassification, RawFinancialRec
 from app.models.user import User
 from app.modules.rag.schemas import (
     DocumentChunkResponse,
+    EmailAttachmentDocumentItem,
+    EmailAttachmentDocumentListResponse,
+    EmailAttachmentIngestRequest,
     FinancialDocumentIngestResponse,
     FinancialDocumentListResponse,
     FinancialDocumentResponse,
@@ -33,11 +38,13 @@ from app.modules.rag.schemas import (
     RagBatchPromoteResponse,
     TextDocumentIngestRequest,
 )
+from app.repositories.email_attachment_repository import EmailAttachmentRepository
 from app.repositories.financial_document_repository import (
     DocumentChunkRepository,
     FinancialDocumentRepository,
 )
 from app.repositories.raw_financial_record_repository import RawFinancialRecordRepository
+from app.services.integration_service import IntegrationService
 
 _OTP_SIGNAL_RE = re.compile(
     r"\b(?:otp|one[-\s]?time\s+password|verification\s+code|security\s+code|login\s+code)\b",
@@ -221,12 +228,16 @@ class DocumentIntelligenceService:
         session: AsyncSession,
         *,
         embedding_service: Any | None = None,
+        gmail_client: GmailClient | None = None,
     ) -> None:
         """Initialize the document intelligence service with session repositories."""
         self.session = session
         self.doc_repo = FinancialDocumentRepository(session)
         self.chunk_repo = DocumentChunkRepository(session)
         self.raw_record_repo = RawFinancialRecordRepository(session)
+        self.attachment_repo = EmailAttachmentRepository(session)
+        self.integration_service = IntegrationService(session)
+        self.gmail_client = gmail_client or GmailClient()
         self._embedding_service = embedding_service
 
     async def ingest_text_document(
@@ -509,3 +520,155 @@ class DocumentIntelligenceService:
             embedded_chunks=embedded_chunks,
             documents=docs,
         )
+
+    async def list_email_attachments(
+        self,
+        user: User,
+        *,
+        processing_status: AttachmentProcessingStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> EmailAttachmentDocumentListResponse:
+        """List synced email attachments owned by ``user`` for on-demand document indexing."""
+        rows, total = await self.attachment_repo.list_with_record_by_user(
+            user.id,
+            processing_status=processing_status,
+            limit=limit,
+            offset=offset,
+        )
+        items = [
+            EmailAttachmentDocumentItem(
+                id=att.id,
+                raw_financial_record_id=att.raw_financial_record_id,
+                filename=att.filename,
+                mime_type=att.mime_type,
+                file_size=att.file_size,
+                is_password_protected=att.is_password_protected,
+                password_hint=att.password_hint,
+                processing_status=att.processing_status.value,
+                error_message=att.error_message,
+                email_subject=att.raw_record.subject if att.raw_record else None,
+                email_sender=(
+                    (att.raw_record.sender_email or att.raw_record.sender)
+                    if att.raw_record
+                    else None
+                ),
+                email_classification=(
+                    att.raw_record.classification.value if att.raw_record else None
+                ),
+                received_at=att.raw_record.received_at if att.raw_record else None,
+                created_at=att.created_at,
+            )
+            for att in rows
+        ]
+        return EmailAttachmentDocumentListResponse(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def ingest_email_attachment(
+        self,
+        user: User,
+        attachment_id: uuid.UUID,
+        payload: EmailAttachmentIngestRequest,
+    ) -> FinancialDocumentIngestResponse:
+        """Fetch an email attachment from Gmail in memory, extract clean text, and index it."""
+        att: EmailAttachment | None = await self.attachment_repo.get_by_id_for_user(
+            attachment_id,
+            user.id,
+            include_record=True,
+        )
+        if att is None:
+            raise NotFoundError("Email attachment not found.")
+        record = att.raw_record
+        if (
+            record is None
+            or not record.connection_id
+            or not record.gmail_message_id
+            or not att.gmail_attachment_id
+        ):
+            raise DomainValidationError(
+                "Attachment is missing its Gmail message pointer and cannot be fetched."
+            )
+
+        connection = await self.integration_service.get_connection(user, record.connection_id)
+        access_token, _ = await self.integration_service.get_valid_access_token(connection)
+        raw_bytes = await self.gmail_client.get_attachment(
+            access_token,
+            record.gmail_message_id,
+            att.gmail_attachment_id,
+        )
+
+        is_pdf = (
+            att.mime_type.lower() == "application/pdf"
+            or att.filename.lower().endswith(".pdf")
+        )
+        is_text = att.mime_type.lower().startswith("text/") or att.filename.lower().endswith(
+            (".txt", ".csv")
+        )
+        page_count: int | None = None
+        if is_pdf:
+            try:
+                extracted_text, page_count = extract_pdf_text_in_memory(
+                    raw_bytes,
+                    password=payload.password,
+                )
+            except DomainValidationError as exc:
+                err_text = str(exc)
+                if "password" in err_text.lower():
+                    att.is_password_protected = True
+                    att.processing_status = AttachmentProcessingStatus.AWAITING_PASSWORD
+                else:
+                    att.processing_status = AttachmentProcessingStatus.FAILED
+                att.error_message = err_text
+                await self.session.commit()
+                raise
+            origin = DocumentSourceOrigin.STATEMENT_PDF
+        elif is_text:
+            try:
+                extracted_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                extracted_text = raw_bytes.decode("latin-1", errors="ignore")
+            origin = DocumentSourceOrigin.GMAIL_EMAIL
+        else:
+            raise DomainValidationError(
+                f"Unsupported attachment type ({att.mime_type}). "
+                "Only PDF and text/CSV are supported."
+            )
+
+        file_sha = hashlib.sha256(raw_bytes).hexdigest()
+        title = (
+            f"{att.filename}"
+            if not record.subject
+            else f"{record.subject} ({att.filename})"
+        )[:255]
+        text_req = TextDocumentIngestRequest(
+            title=title,
+            raw_text=extracted_text,
+            source_ref=f"email_att:{att.id}",
+            document_type=payload.document_type,
+            source_origin=origin,
+            document_date=record.received_at,
+            account_id=payload.account_id,
+            raw_financial_record_id=record.id,
+            metadata={
+                "file_name": att.filename,
+                "email_attachment_id": str(att.id),
+                "pdf_sha256": file_sha,
+                "sender": record.sender_email or record.sender,
+            },
+            auto_index=payload.auto_index,
+        )
+        result = await self.ingest_text_document(
+            user,
+            text_req,
+            page_count=page_count,
+            classification_hint=record.classification.value,
+        )
+        att.content_hash = file_sha
+        att.error_message = None
+        att.processing_status = AttachmentProcessingStatus.PROCESSED
+        await self.session.commit()
+        return result

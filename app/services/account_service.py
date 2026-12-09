@@ -280,8 +280,29 @@ class AccountService:
                     matched_by_last4[key] = acc
 
         records = await self.raw_record_repo.list_with_extracted_payload(user.id, limit=500)
+        allowed_classifications = {
+            EmailClassification.BANK_ALERT,
+            EmailClassification.CARD_ALERT,
+            EmailClassification.UPI_ALERT,
+            EmailClassification.STATEMENT,
+            EmailClassification.BILL_REMINDER,
+            EmailClassification.SALARY,
+            EmailClassification.REFUND,
+        }
+        promo_noise_re = re.compile(
+            r"\b(?:split bills|webinar|mutual fund|valuation|retrenchment|"
+            r"building a custom|newsletter|unsubscribe|try paytm)\b",
+            re.IGNORECASE,
+        )
         buckets: dict[str, _HintAccumulator] = {}
         for rec in records:
+            inferred_inst = _infer_institution(rec.sender_email or rec.sender, rec.subject)
+            if rec.classification not in allowed_classifications and inferred_inst is None:
+                continue
+            subject_str = (rec.subject or "").strip()
+            if promo_noise_re.search(subject_str) and inferred_inst is None:
+                continue
+
             payload = rec.extracted_payload or {}
             digits = _extract_last4(
                 str(payload.get("account_hint")) if payload.get("account_hint") else None

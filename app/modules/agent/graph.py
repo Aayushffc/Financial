@@ -15,7 +15,11 @@ from app.core.exceptions import AppError
 from app.infra.llm.client import GroqLLMClient
 from app.models.user import User
 from app.modules.agent.prompts import build_agent_system_prompt
-from app.modules.agent.schemas import AgentAnswerResponse, AgentToolTraceItem
+from app.modules.agent.schemas import (
+    AgentAnswerResponse,
+    AgentToolTraceItem,
+    TokenUsageSummary,
+)
 from app.modules.ai_tools.registry import FinancialToolRegistry
 from app.modules.rag.schemas import DocumentCitation
 
@@ -34,6 +38,9 @@ class AgentGraphState(BaseModel):
     citations: list[DocumentCitation] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     final_answer: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
 
 
 def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -121,6 +128,9 @@ def build_financial_agent_graph(
             return {
                 "messages": [*messages, completion.raw_message],
                 "pending_tool_calls": [],
+                "input_tokens": state.input_tokens + completion.usage.input_tokens,
+                "output_tokens": state.output_tokens + completion.usage.output_tokens,
+                "total_tokens": state.total_tokens + completion.usage.total_tokens,
                 "final_answer": completion.content
                 or "Unable to synthesize an answer from the retrieved financial evidence.",
             }
@@ -132,14 +142,23 @@ def build_financial_agent_graph(
             temperature=0.0,
         )
         updated_messages = [*messages, completion.raw_message]
+        next_in = state.input_tokens + completion.usage.input_tokens
+        next_out = state.output_tokens + completion.usage.output_tokens
+        next_tot = state.total_tokens + completion.usage.total_tokens
         if completion.tool_calls:
             return {
                 "messages": updated_messages,
                 "pending_tool_calls": completion.tool_calls,
+                "input_tokens": next_in,
+                "output_tokens": next_out,
+                "total_tokens": next_tot,
             }
         return {
             "messages": updated_messages,
             "pending_tool_calls": [],
+            "input_tokens": next_in,
+            "output_tokens": next_out,
+            "total_tokens": next_tot,
             "final_answer": completion.content
             or "No matching financial records or document evidence were available to answer.",
         }
@@ -373,6 +392,11 @@ def state_to_agent_response(
         citations=list(final_state["citations"]),
         warnings=warnings,
         trace=trace if include_trace else [],
+        token_usage=TokenUsageSummary(
+            input_tokens=int(final_state.get("input_tokens", 0)),
+            output_tokens=int(final_state.get("output_tokens", 0)),
+            total_tokens=int(final_state.get("total_tokens", 0)),
+        ),
         generated_at=datetime.now(UTC),
     )
 

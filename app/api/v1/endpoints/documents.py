@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import CurrentUser, DbSession
+from app.models.email_attachment import AttachmentProcessingStatus
 from app.models.financial_document import DocumentIndexingStatus, FinancialDocumentType
 from app.modules.rag.document_service import DocumentIntelligenceService
 from app.modules.rag.embedding_service import DocumentEmbeddingService
@@ -15,6 +16,8 @@ from app.modules.rag.schemas import (
     DocumentQueryResponse,
     DocumentSearchRequest,
     DocumentSearchResponse,
+    EmailAttachmentDocumentListResponse,
+    EmailAttachmentIngestRequest,
     EmbedDocumentRequest,
     EmbedDocumentResponse,
     FinancialDocumentIngestResponse,
@@ -171,6 +174,46 @@ async def query_financial_documents(
 ) -> DocumentQueryResponse:
     """Retrieve reranked evidence with page/section citations and optional LLM Q&A."""
     return await service.query_documents(current_user, payload)
+
+
+@router.get(
+    "/email-attachments",
+    response_model=EmailAttachmentDocumentListResponse,
+    summary="List synced Gmail email attachments available for RAG indexing",
+)
+async def list_email_attachments(
+    current_user: CurrentUser,
+    service: DocumentServiceDep,
+    processing_status: Annotated[AttachmentProcessingStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> EmailAttachmentDocumentListResponse:
+    """List synced Gmail attachments (statements, bills, invoices) owned by the user."""
+    return await service.list_email_attachments(
+        current_user,
+        processing_status=processing_status,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/email-attachments/{attachment_id}/ingest",
+    response_model=FinancialDocumentIngestResponse,
+    summary="Fetch a Gmail attachment in memory, parse/decrypt it, and index into RAG",
+)
+async def ingest_email_attachment(
+    attachment_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: DocumentServiceDep,
+    payload: EmailAttachmentIngestRequest | None = None,
+) -> FinancialDocumentIngestResponse:
+    """Download a synced Gmail PDF/text attachment strictly in memory and index chunks."""
+    return await service.ingest_email_attachment(
+        current_user,
+        attachment_id,
+        payload or EmailAttachmentIngestRequest(),
+    )
 
 
 @router.get(

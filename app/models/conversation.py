@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -157,6 +158,24 @@ class AssistantMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         default=list,
         server_default=text("'[]'::jsonb"),
+    )
+    input_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    output_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    total_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
     )
 
     conversation: Mapped["AssistantConversation"] = relationship(back_populates="messages")

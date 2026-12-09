@@ -135,6 +135,9 @@ class FinancialAgentService:
             tool_failures_count=failures_count,
             needs_clarification=response.needs_clarification,
             duration_ms=duration_ms,
+            input_tokens=response.token_usage.input_tokens,
+            output_tokens=response.token_usage.output_tokens,
+            total_tokens=response.token_usage.total_tokens,
         )
         ai_logger.info(
             "Agent run complete user=%s intent=%s grounded=%s tools=%s calls=%d duration_ms=%.1f",
