@@ -3,7 +3,7 @@
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,6 +47,50 @@ from app.schemas.transaction import (
 )
 
 _HINT_LAST4_RE = re.compile(r"(\d{4})\b")
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _should_adjust_balance(
+    account: FinancialAccount,
+    *,
+    status: TransactionStatus,
+    occurred_at: datetime,
+    explicit: bool | None = None,
+) -> bool:
+    """Return True when a transaction should update ``account.current_balance``."""
+    if status == TransactionStatus.PENDING:
+        return False
+    if explicit is not None:
+        return explicit
+    anchor = account.balance_as_of or account.created_at
+    if anchor is None:
+        return True
+    return _as_utc(occurred_at) >= _as_utc(anchor)
+
+
+def _apply_account_balance_delta(
+    account: FinancialAccount,
+    *,
+    direction: TransactionDirection,
+    amount: Decimal,
+    invert: bool = False,
+) -> None:
+    """Apply (or reverse when ``invert=True``) a transaction's balance effect."""
+    delta = -amount if invert else amount
+    if account.account_type == AccountType.CREDIT_CARD:
+        # Credit card balance represents debt owed: DEBIT increases debt, CREDIT reduces it.
+        if direction == TransactionDirection.DEBIT:
+            account.current_balance += delta
+        else:
+            account.current_balance -= delta
+    else:
+        if direction == TransactionDirection.CREDIT:
+            account.current_balance += delta
+        else:
+            account.current_balance -= delta
 
 
 def _serialize_source(source: TransactionSource) -> TransactionSourceResponse:
@@ -193,7 +237,7 @@ class TransactionService:
             payload.currency
             or str(extracted.get("currency") or account.currency or user.default_currency)
         )
-        merchant_name = (
+        raw_merchant = (
             payload.merchant_name
             if "merchant_name" in payload.model_fields_set
             else (
@@ -202,7 +246,37 @@ class TransactionService:
                 else None
             )
         )
-        description = payload.description or record.subject
+        raw_description = payload.description or record.subject or ""
+
+        from app.schemas.normalization import TransactionNormalizeRequest
+        from app.services.transaction_normalization_service import normalize_transaction_data
+
+        norm = normalize_transaction_data(
+            TransactionNormalizeRequest(
+                description=raw_description,
+                merchant_name=raw_merchant,
+                amount=payload.amount,
+                currency=currency,
+                occurred_at=occurred_at,
+                direction=payload.direction.value,
+                kind=payload.kind.value,
+                payment_method=payload.payment_method.value,
+                reference_number=(
+                    str(extracted["reference_number"])
+                    if extracted.get("reference_number")
+                    else None
+                ),
+            )
+        )
+        merchant_name = norm.cleaned_merchant_name or raw_merchant
+        description = norm.normalized_description or raw_description
+        notes = payload.notes
+        if (
+            not notes
+            and record.subject
+            and description.strip() != record.subject.strip()
+        ):
+            notes = f"Original email: {record.subject.strip()}"
 
         potential_duplicates = await self.tx_repo.find_duplicate_candidates(
             user.id,
@@ -239,12 +313,20 @@ class TransactionService:
                 else None
             ),
             extracted_account_hint=(
-                str(extracted["account_hint"]) if extracted.get("account_hint") else None
+                norm.account_hint
+                or (
+                    str(extracted["account_hint"])
+                    if extracted.get("account_hint")
+                    else None
+                )
             ),
             reference_number=(
-                str(extracted["reference_number"])
-                if extracted.get("reference_number")
-                else None
+                norm.reference_number
+                or (
+                    str(extracted["reference_number"])
+                    if extracted.get("reference_number")
+                    else None
+                )
             ),
             confidence=(
                 Decimal(str(extracted["confidence"]))
@@ -257,7 +339,7 @@ class TransactionService:
             direction=payload.direction,
             kind=payload.kind,
             amount=payload.amount,
-            currency=currency,
+            currency=norm.currency or currency,
             occurred_at=occurred_at,
             merchant_name=merchant_name,
             description=description,
@@ -266,7 +348,7 @@ class TransactionService:
             meal_context=payload.meal_context,
             payment_method=payload.payment_method,
             status=payload.status,
-            notes=payload.notes,
+            notes=notes,
             source=source,
         )
         return await self.create_transaction(user, transaction_payload)
@@ -365,6 +447,19 @@ class TransactionService:
             )
 
         await self.source_repo.add(source)
+        if _should_adjust_balance(
+            account,
+            status=tx.status,
+            occurred_at=tx.occurred_at,
+            explicit=payload.adjust_account_balance,
+        ):
+            _apply_account_balance_delta(
+                account,
+                direction=tx.direction,
+                amount=tx.amount,
+            )
+            account.balance_as_of = datetime.now(UTC)
+
         if raw_record is not None:
             raw_record.processing_status = RecordProcessingStatus.LINKED
         await self.session.commit()
@@ -546,15 +641,26 @@ class TransactionService:
         user: User,
         transaction_id: uuid.UUID,
     ) -> None:
-        """Delete a user's canonical Transaction and its cascaded provenance records."""
+        """Delete a user's canonical Transaction and reverse recent balance impact."""
         tx = await self.tx_repo.get_by_id_for_user(
             transaction_id,
             user.id,
             include_sources=False,
-            include_account=False,
+            include_account=True,
         )
         if tx is None:
             raise NotFoundError("Transaction not found")
+        if tx.account is not None and _should_adjust_balance(
+            tx.account,
+            status=tx.status,
+            occurred_at=tx.occurred_at,
+        ):
+            _apply_account_balance_delta(
+                tx.account,
+                direction=tx.direction,
+                amount=tx.amount,
+                invert=True,
+            )
         await self.tx_repo.delete(tx)
         await self.tx_repo.flush()
 
@@ -676,6 +782,13 @@ class TransactionService:
         skipped_incomplete = 0
 
         for record in records:
+            if record.classification in (
+                EmailClassification.STATEMENT,
+                EmailClassification.BILL_REMINDER,
+                EmailClassification.IGNORED,
+            ):
+                continue
+
             extracted: dict[str, object] = dict(record.extracted_payload or {})
             raw_amt = extracted.get("amount")
             amount: Decimal | None = None

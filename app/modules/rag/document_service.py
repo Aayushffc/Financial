@@ -8,7 +8,7 @@ import re
 import uuid
 from typing import Any
 
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -672,3 +672,60 @@ class DocumentIntelligenceService:
         att.processing_status = AttachmentProcessingStatus.PROCESSED
         await self.session.commit()
         return result
+
+    async def download_email_attachment(
+        self,
+        user: User,
+        attachment_id: uuid.UUID,
+        *,
+        password: str | None = None,
+    ) -> tuple[bytes, str, str]:
+        """Fetch an email attachment from Gmail in memory and optionally unlock encrypted PDF."""
+        att: EmailAttachment | None = await self.attachment_repo.get_by_id_for_user(
+            attachment_id,
+            user.id,
+            include_record=True,
+        )
+        if att is None:
+            raise NotFoundError("Email attachment not found.")
+        record = att.raw_record
+        if (
+            record is None
+            or not record.connection_id
+            or not record.gmail_message_id
+            or not att.gmail_attachment_id
+        ):
+            raise DomainValidationError(
+                "Attachment is missing its Gmail message pointer and cannot be opened."
+            )
+
+        connection = await self.integration_service.get_connection(user, record.connection_id)
+        access_token, _ = await self.integration_service.get_valid_access_token(connection)
+        raw_bytes = await self.gmail_client.get_attachment(
+            access_token,
+            record.gmail_message_id,
+            att.gmail_attachment_id,
+        )
+
+        is_pdf = (
+            att.mime_type.lower() == "application/pdf"
+            or att.filename.lower().endswith(".pdf")
+        )
+        if is_pdf and password:
+            try:
+                reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
+                if reader.is_encrypted:
+                    if reader.decrypt(password) == 0:
+                        raise DomainValidationError("Invalid PDF password")
+                    writer = PdfWriter()
+                    for page in reader.pages:
+                        writer.add_page(page)
+                    out_buf = io.BytesIO()
+                    writer.write(out_buf)
+                    return out_buf.getvalue(), "application/pdf", att.filename
+            except DomainValidationError:
+                raise
+            except PdfReadError as exc:
+                raise DomainValidationError(f"Unable to open PDF: {exc}") from exc
+
+        return raw_bytes, att.mime_type or "application/pdf", att.filename

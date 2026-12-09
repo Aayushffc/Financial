@@ -214,9 +214,26 @@ async def create_transaction_from_raw_record(
     payload: RawRecordTransactionCreate,
     current_user: CurrentUser,
     service: TransactionServiceDep,
+    categorization_service: TxCategorizationServiceDep,
+    auto_categorize: Annotated[bool, Query()] = False,
 ) -> TransactionCreateResponse:
     """Promote an extracted Gmail record after the user reviews and confirms its details."""
-    return await service.create_from_raw_record(current_user, raw_record_id, payload)
+    res = await service.create_from_raw_record(current_user, raw_record_id, payload)
+    if res.created and auto_categorize:
+        cat_res = await categorization_service.categorize_transaction(
+            current_user,
+            res.transaction.id,
+            TransactionCategorizeApplyRequest(
+                overwrite=False,
+                resolve_merchant_first=True,
+            ),
+        )
+        return TransactionCreateResponse(
+            transaction=cat_res.transaction,
+            created=res.created,
+            potential_duplicate_ids=res.potential_duplicate_ids,
+        )
+    return res
 
 
 @router.get(

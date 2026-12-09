@@ -262,8 +262,9 @@ class TransactionCategorizationService:
         allowed = ", ".join(spec.name for spec in CANONICAL_CATEGORY_SPECS)
         system_prompt = (
             "You classify personal finance transactions into exactly one category from this "
-            f"list: [{allowed}]. Respond strictly as JSON with keys: "
-            '"category" (exact string from list), "subcategory" (short string or null), '
+            f"list: [{allowed}]. Use 'Transfers' ONLY for self-transfers or paying off a credit "
+            "card bill — NEVER for ordinary credit card purchases. Respond strictly as JSON with "
+            'keys: "category" (exact string from list), "subcategory" (short string or null), '
             '"confidence" (float 0.50 to 0.85).'
         )
         user_prompt = (

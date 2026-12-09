@@ -13,6 +13,8 @@ from app.models.statement import StatementProcessingStatus, StatementType
 from app.schemas.statement import (
     StatementCreate,
     StatementCreateResponse,
+    StatementFromAttachmentRequest,
+    StatementFromAttachmentResponse,
     StatementListResponse,
     StatementReconciliationResponse,
     StatementResponse,
@@ -113,6 +115,22 @@ async def upload_statement(
         opening_balance=payload.opening_balance,
         closing_balance=payload.closing_balance,
     )
+
+
+@router.post(
+    "/from-email-attachment/{attachment_id}",
+    response_model=StatementFromAttachmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Parse synced Gmail PDF attachment and register Statement",
+)
+async def import_statement_from_email_attachment(
+    attachment_id: uuid.UUID,
+    payload: StatementFromAttachmentRequest,
+    current_user: CurrentUser,
+    service: StatementServiceDep,
+) -> StatementFromAttachmentResponse:
+    """Parse a synced email PDF statement in memory and index into Statements + RAG."""
+    return await service.import_from_email_attachment(current_user, attachment_id, payload)
 
 
 @router.get(

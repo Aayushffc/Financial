@@ -183,3 +183,22 @@ class StatementReconciliationResponse(BaseModel):
     ledger_vs_closing_discrepancy: Decimal | None = None
     is_balanced: bool
     source_scope: str
+
+
+class StatementFromAttachmentRequest(BaseModel):
+    """Parse a synced Gmail PDF attachment in memory into a registered Statement + RAG doc."""
+
+    account_id: uuid.UUID
+    password: str | None = None
+    auto_index_rag: bool = True
+    use_llm: bool = True
+
+
+class StatementFromAttachmentResponse(BaseModel):
+    """Outcome of parsing and registering a Gmail statement attachment."""
+
+    statement: StatementResponse
+    duplicate_detected: bool
+    parsed_by: str
+    rag_document_id: uuid.UUID | None = None
+    embedded_chunks: int = 0

@@ -940,6 +940,69 @@ class EmailSyncService:
             raise NotFoundError("Raw financial record not found.")
         return record
 
+    async def ignore_record(self, user: User, record_id: uuid.UUID) -> RawFinancialRecord:
+        """Mark a raw financial email as ignored so it leaves the actionable review queue."""
+        record = await self.get_record(user, record_id)
+        record.classification = EmailClassification.IGNORED
+        record.classification_reason = "user_marked_ignored"
+        record.processing_status = RecordProcessingStatus.IGNORED
+        await self.session.commit()
+        return await self.get_record(user, record_id)
+
+    async def ignore_records_batch(
+        self,
+        user: User,
+        record_ids: Sequence[uuid.UUID],
+    ) -> int:
+        """Mark multiple user-owned raw financial emails as ignored."""
+        ignored = 0
+        for rec_id in record_ids:
+            record = await self.record_repo.get_by_id_for_user(
+                rec_id,
+                user.id,
+                include_attachments=False,
+            )
+            if record is not None:
+                record.classification = EmailClassification.IGNORED
+                record.classification_reason = "user_marked_ignored"
+                record.processing_status = RecordProcessingStatus.IGNORED
+                ignored += 1
+        if ignored:
+            await self.session.commit()
+        return ignored
+
+    async def smart_process_records(
+        self,
+        user: User,
+        *,
+        connection_id: uuid.UUID | None = None,
+        limit: int = 100,
+        use_llm_fallback: bool = True,
+    ) -> tuple[int, int, int, int, list[RawFinancialRecord]]:
+        """Run deterministic classification plus AI/rule extraction across pending records."""
+        classified = await self.classifier.classify_pending_records(
+            user.id,
+            connection_id=connection_id,
+            limit=limit,
+        )
+        extracted = await self.extractor.extract_pending_records(
+            user.id,
+            connection_id=connection_id,
+            limit=limit,
+            use_llm_fallback=use_llm_fallback,
+        )
+        extracted_count = sum(
+            1 for r in extracted if r.processing_status == RecordProcessingStatus.EXTRACTED
+        )
+        ignored_count = sum(
+            1 for r in classified if r.processing_status == RecordProcessingStatus.IGNORED
+        ) + sum(1 for r in extracted if r.processing_status == RecordProcessingStatus.IGNORED)
+        failed_count = sum(
+            1 for r in extracted if r.processing_status == RecordProcessingStatus.FAILED
+        )
+        items = [r for r in extracted if r.processing_status == RecordProcessingStatus.EXTRACTED]
+        return len(classified), extracted_count, ignored_count, failed_count, items
+
     async def inspect_record_attachment(
         self,
         user: User,

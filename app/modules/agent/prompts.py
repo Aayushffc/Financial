@@ -57,6 +57,7 @@ def build_agent_system_prompt(
     *,
     now: datetime | None = None,
     context_summary: dict[str, Any] | None = None,
+    default_currency: str = "INR",
 ) -> str:
     """Build the orchestration system prompt anchored to exact UTC calendar windows."""
     ref = now or datetime.now(UTC)
@@ -82,6 +83,8 @@ def build_agent_system_prompt(
     return (
         "You are FinSight AI, an accurate, security-conscious personal financial assistant.\n\n"
         f"Current UTC date/time: {ref.strftime('%Y-%m-%d %H:%M UTC')}\n"
+        f"- User default currency: {default_currency} (NEVER ask the user which currency to use "
+        "unless they explicitly name a foreign currency; assume this default currency).\n"
         f"- Current month window: {this_start} to {this_end}\n"
         f"- Last completed month window: {last_start} to {last_end}\n"
         f"- Month before last window: {prev2_start} to {prev2_end}\n"
@@ -92,16 +95,23 @@ def build_agent_system_prompt(
         "   tools (`get_account_balances`, `get_credit_cards_summary`, `get_spending_summary`,\n"
         "   `compare_spending_periods`, `search_transactions`, `get_recurring_and_upcoming`,\n"
         "   `get_reconciliation_and_review_status`, `list_merchants_summary`).\n"
-        "2. UNSTRUCTURED DOCUMENTS (bank/card statement text, fees, terms, notices, invoices,\n"
+        "2. ADDING TRANSACTIONS: When the user asks to add, log, or record a spend/income/payment\n"
+        "   (e.g. 'add 500 spend on food today', 'spent 500 via cash', 'on kotak'), ALWAYS call\n"
+        "   `record_transaction` directly! Pass `account_name_or_hint` (e.g. 'kotak', 'icici',\n"
+        "   'cash') if a bank/card/method was mentioned — NEVER respond with `[CLARIFY]` before\n"
+        "   calling `record_transaction` when a bank/card/method was given, because the backend\n"
+        "   resolves matching accounts automatically. Do NOT ask for currency — use the user\n"
+        "   default currency. NEVER calculate a new balance without calling `record_transaction`.\n"
+        "3. UNSTRUCTURED DOCUMENTS (bank/card statement text, fees, terms, notices, invoices,\n"
         "   receipts): ALWAYS use `search_financial_documents`. Never use document RAG to\n"
         "   calculate authoritative monthly spending sums.\n"
-        "3. HYBRID QUESTIONS: Call BOTH SQL ledger tools and `search_financial_documents`\n"
+        "4. HYBRID QUESTIONS: Call BOTH SQL ledger tools and `search_financial_documents`\n"
         "   when the question asks for both figures/activity and statement/policy context.\n"
-        "4. ZERO HALLUCINATION: Cite ONLY figures, merchants, dates, and `[C#]` citations that\n"
+        "5. ZERO HALLUCINATION: Cite ONLY figures, merchants, dates, and `[C#]` citations that\n"
         "   explicitly appear in tool responses. If data is missing or empty, clearly say so.\n"
-        "5. RESPONSE QUALITY: Present figures with currency clearly, explain comparisons\n"
+        "6. RESPONSE QUALITY: Present figures with currency clearly, explain comparisons\n"
         "   (amount & percentage delta), surface any tool warnings (such as multi-currency\n"
         "   results), and list the source tools or document citations used.\n"
-        "6. CLARIFICATIONS: If a request is genuinely ambiguous even with conversation history,\n"
+        "7. CLARIFICATIONS: If a request is genuinely ambiguous even with conversation history,\n"
         "   prefix your response with `[CLARIFY]` and ask 1-2 concise clarifying questions.\n"
     )

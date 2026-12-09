@@ -18,9 +18,13 @@ from app.schemas.ingestion import (
     IngestionJobResponse,
     RawFinancialRecordResponse,
     RawRecordListResponse,
+    RecordIgnoreBatchRequest,
+    RecordIgnoreBatchResponse,
     RecordStageRunRequest,
     RecordStageRunResponse,
     RetryJobRequest,
+    SmartProcessRequest,
+    SmartProcessResponse,
 )
 from app.services.ingestion import (
     EmailClassificationService,
@@ -330,6 +334,68 @@ async def list_raw_records(
         limit=limit,
         offset=offset,
     )
+
+
+@router.post(
+    "/records/smart-process",
+    response_model=SmartProcessResponse,
+    summary="Classify pending emails and run AI/deterministic extraction + junk filtering",
+)
+async def smart_process_records(
+    payload: SmartProcessRequest,
+    current_user: CurrentUser,
+    service: EmailSyncServiceDep,
+) -> SmartProcessResponse:
+    """Run classification and extraction across pending emails in one step."""
+    (
+        classified_count,
+        extracted_count,
+        ignored_count,
+        failed_count,
+        items,
+    ) = await service.smart_process_records(
+        current_user,
+        connection_id=payload.connection_id,
+        limit=payload.limit,
+        use_llm_fallback=payload.use_llm_fallback,
+    )
+    return SmartProcessResponse(
+        classified_count=classified_count,
+        extracted_count=extracted_count,
+        ignored_count=ignored_count,
+        failed_count=failed_count,
+        items=[RawFinancialRecordResponse.model_validate(row) for row in items],
+    )
+
+
+@router.post(
+    "/records/ignore-batch",
+    response_model=RecordIgnoreBatchResponse,
+    summary="Mark multiple raw email records as ignored",
+)
+async def ignore_records_batch(
+    payload: RecordIgnoreBatchRequest,
+    current_user: CurrentUser,
+    service: EmailSyncServiceDep,
+) -> RecordIgnoreBatchResponse:
+    """Bulk-ignore junk or promotional raw emails so they leave the review queue."""
+    ignored_count = await service.ignore_records_batch(current_user, payload.record_ids)
+    return RecordIgnoreBatchResponse(ignored_count=ignored_count)
+
+
+@router.post(
+    "/records/{record_id}/ignore",
+    response_model=RawFinancialRecordResponse,
+    summary="Mark one raw email record as ignored",
+)
+async def ignore_raw_record(
+    record_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: EmailSyncServiceDep,
+) -> RawFinancialRecordResponse:
+    """Mark one junk or non-applicable raw email as ignored."""
+    row = await service.ignore_record(current_user, record_id)
+    return RawFinancialRecordResponse.model_validate(row)
 
 
 @router.get(

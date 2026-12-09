@@ -214,3 +214,102 @@ async def test_extract_with_groq_llm_fallback_for_missing_fields() -> None:
     assert updated.extracted_payload["amount"] == "649"
     assert updated.extracted_payload["merchant_name"] == "Netflix India"
     assert updated.extracted_payload["extraction_method"] == "llm_groq"
+
+
+@pytest.mark.unit
+def test_promotional_emails_ignored_and_statements_do_not_fake_transactions() -> None:
+    """Ensure promo emails are ignored and statements do not emit fake spend/income amounts."""
+    promo = classify_email_content(
+        sender="no-reply@paytm.com",
+        sender_email="no-reply@paytm.com",
+        subject="Going on a Trip with Friends? Try Paytm Split Bills",
+        body_text="Split group expenses easily via Paytm. Unsubscribe anytime refxx5392.",
+    )
+    assert promo.classification == EmailClassification.IGNORED
+
+    stmt_rec = _make_record(
+        sender="credit_cards@icicibank.com",
+        sender_email="credit_cards@icicibank.com",
+        subject=(
+            "Amazon Pay ICICI Bank Credit Card Statement for the period August 4 to September 3"
+        ),
+        raw_content=(
+            "Credit Card XXXX-4004. Total Amount Due: INR 15,564.90. "
+            "Cashback INR 900.00 credited to card account."
+        ),
+        classification=EmailClassification.STATEMENT,
+    )
+    stmt_extracted = extract_transaction_deterministic(stmt_rec)
+    assert stmt_extracted.account_hint == "4004"
+    assert stmt_extracted.total_due == Decimal("15564.90")
+    assert stmt_extracted.amount is None
+    assert stmt_extracted.direction is None
+    assert stmt_extracted.merchant_name is None
+
+
+@pytest.mark.unit
+def test_boilerplate_footer_phrases_never_extracted_as_merchants() -> None:
+    """Reject bank email footer boilerplate from becoming fake merchant names."""
+    axis_card = _make_record(
+        sender="alerts@axisbank.com",
+        sender_email="alerts@axisbank.com",
+        subject="INR 220 spent on credit card no. XX8879",
+        raw_content=(
+            "INR 220.00 spent on Axis Bank Credit Card no. XX8879 on 07-12-2026. "
+            "We are happy to help you. Always at your service."
+        ),
+        classification=EmailClassification.CARD_ALERT,
+    )
+    axis_extracted = extract_transaction_deterministic(axis_card)
+    assert axis_extracted.amount == Decimal("220.00")
+    assert axis_extracted.merchant_name is None
+
+    kotak_upi = _make_record(
+        sender="bankalerts@kotak.com",
+        sender_email="bankalerts@kotak.com",
+        subject="UPI credit received successfully",
+        raw_content=(
+            "Rs. 400.00 credited to Kotak A/c XX6392 via UPI. "
+            "Click here to read secure banking tips in your preferred language."
+        ),
+        classification=EmailClassification.UPI_ALERT,
+    )
+    kotak_extracted = extract_transaction_deterministic(kotak_upi)
+    assert kotak_extracted.amount == Decimal("400.00")
+    assert kotak_extracted.merchant_name is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("sender", "subject", "body"),
+    [
+        (
+            "no-reply@accounts.google.com",
+            "Security alert for aayushffc@gmail.com",
+            "A new sign-in was detected on Windows device ref xx0212.",
+        ),
+        (
+            "noreply@swiggy.in",
+            "Your Swiggy order was successfully delivered",
+            "Order #xx4017 delivered superfast. Rate your delivery partner.",
+        ),
+        (
+            "express@airbnb.com",
+            "Your receipt from Airbnb",
+            "Receipt for reservation xx3965 in Goa. Reservation reminder included.",
+        ),
+    ],
+)
+def test_delivery_security_and_booking_noise_classified_ignored(
+    sender: str,
+    subject: str,
+    body: str,
+) -> None:
+    """Non-ledger notifications without PDF statements classify as IGNORED pre-LLM."""
+    result = classify_email_content(
+        sender=sender,
+        sender_email=sender,
+        subject=subject,
+        body_text=body,
+    )
+    assert result.classification == EmailClassification.IGNORED

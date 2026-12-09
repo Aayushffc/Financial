@@ -102,6 +102,7 @@ class FinancialAgentService:
             history_messages=prior,
             context_summary=context_summary,
             now=now,
+            default_currency=user.default_currency,
         )
         try:
             final_state = await asyncio.wait_for(

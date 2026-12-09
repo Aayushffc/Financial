@@ -3,6 +3,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
@@ -11,8 +12,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_security import redact_sensitive_financial_text
 from app.core.config import settings
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, DomainValidationError
 from app.infra.llm.client import GroqLLMClient
+from app.models.financial_account import AccountType, FinancialAccount
+from app.models.transaction import (
+    PaymentMethod,
+    TransactionDirection,
+    TransactionKind,
+    TransactionStatus,
+)
 from app.models.user import User
 from app.modules.agent.prompts import build_agent_system_prompt
 from app.modules.agent.schemas import (
@@ -20,8 +28,14 @@ from app.modules.agent.schemas import (
     AgentToolTraceItem,
     TokenUsageSummary,
 )
-from app.modules.ai_tools.registry import FinancialToolRegistry
+from app.modules.ai_tools.registry import FinancialToolRegistry, resolve_category_filter
+from app.modules.ai_tools.schemas import ToolInvocationResult
 from app.modules.rag.schemas import DocumentCitation
+from app.repositories.account_repository import FinancialAccountRepository
+from app.schemas.account import FinancialAccountCreate
+from app.schemas.transaction import TransactionCreate
+from app.services.account_service import AccountService
+from app.services.transaction_service import TransactionService
 
 
 class AgentGraphState(BaseModel):
@@ -93,6 +107,220 @@ def _compute_confidence(
     return "medium"
 
 
+class _AgentRecordTransactionInput(BaseModel):
+    """Input schema for agent-initiated ledger transaction recording."""
+
+    amount: Decimal = Field(gt=Decimal("0"))
+    description: str = Field(min_length=1, max_length=255)
+    direction: Literal["debit", "credit"] = "debit"
+    kind: Literal["expense", "income", "refund", "transfer", "card_payment"] = "expense"
+    category: str | None = Field(default=None, max_length=64)
+    merchant_name: str | None = Field(default=None, max_length=160)
+    payment_method: Literal[
+        "cash",
+        "upi",
+        "credit_card",
+        "debit_card",
+        "net_banking",
+        "bank_transfer",
+        "auto_debit",
+    ] = "upi"
+    account_name_or_hint: str | None = Field(default=None, max_length=120)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    occurred_at: datetime | None = None
+
+
+_RECORD_TRANSACTION_OPENAI_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "record_transaction",
+        "description": (
+            "Save a real expense, income, refund, or card payment transaction into the user's "
+            "PostgreSQL ledger and update the linked account's balance. Always use the user's "
+            "default currency unless explicitly stated otherwise."
+        ),
+        "parameters": _AgentRecordTransactionInput.model_json_schema(),
+    },
+}
+
+
+async def _resolve_agent_target_account(
+    *,
+    user: User,
+    session: AsyncSession,
+    payment_method: PaymentMethod,
+    hint: str | None,
+) -> FinancialAccount:
+    """Resolve an active user account from hint/payment method or raise a clear choice list."""
+    repo = FinancialAccountRepository(session)
+    accounts = await repo.list_by_user(user.id, active_only=True, include_card=True)
+    cleaned_hint = hint.strip().lower() if hint and hint.strip() else None
+
+    if cleaned_hint:
+        matches: list[FinancialAccount] = []
+        for acc in accounts:
+            card_last4 = acc.credit_card.last_four_digits.lower() if acc.credit_card else ""
+            fields = (
+                acc.name.lower(),
+                (acc.institution or "").lower(),
+                (acc.masked_number or "").lower(),
+                card_last4,
+                acc.account_type.value.lower(),
+            )
+            if any(cleaned_hint in field for field in fields if field):
+                matches.append(acc)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(acc.name for acc in matches)
+            raise DomainValidationError(
+                f"Multiple accounts match '{hint}': {names}. Please specify which one."
+            )
+        if "cash" in cleaned_hint:
+            created_cash = await AccountService(session).create_account(
+                user,
+                FinancialAccountCreate(
+                    name="Cash",
+                    account_type=AccountType.CASH,
+                    currency=user.default_currency,
+                    current_balance=Decimal("0.00"),
+                    is_active=True,
+                ),
+            )
+            cash_acc = await repo.get_by_id_for_user(created_cash.id, user.id, include_card=False)
+            if cash_acc is not None:
+                return cash_acc
+
+    if payment_method == PaymentMethod.CASH:
+        cash_accounts = [acc for acc in accounts if acc.account_type == AccountType.CASH]
+        if len(cash_accounts) >= 1:
+            return cash_accounts[0]
+        created_cash = await AccountService(session).create_account(
+            user,
+            FinancialAccountCreate(
+                name="Cash",
+                account_type=AccountType.CASH,
+                currency=user.default_currency,
+                current_balance=Decimal("0.00"),
+                is_active=True,
+            ),
+        )
+        cash_acc = await repo.get_by_id_for_user(created_cash.id, user.id, include_card=False)
+        if cash_acc is not None:
+            return cash_acc
+
+    if not accounts:
+        raise DomainValidationError(
+            "You have no active financial accounts yet. Add a bank, cash, or card account first."
+        )
+
+    if payment_method == PaymentMethod.CREDIT_CARD:
+        card_accounts = [acc for acc in accounts if acc.account_type == AccountType.CREDIT_CARD]
+        if len(card_accounts) == 1:
+            return card_accounts[0]
+    else:
+        bank_accounts = [acc for acc in accounts if acc.account_type == AccountType.BANK]
+        if len(bank_accounts) == 1:
+            return bank_accounts[0]
+
+    if len(accounts) == 1:
+        return accounts[0]
+
+    available_names = ", ".join(acc.name for acc in accounts)
+    raise DomainValidationError(
+        f"Multiple active accounts found ({available_names}). Please specify which account to use."
+    )
+
+
+async def _execute_agent_record_transaction(
+    *,
+    user: User,
+    session: AsyncSession,
+    raw_args: dict[str, Any],
+) -> ToolInvocationResult:
+    """Validate and persist a chat-logged Transaction via ``TransactionService``."""
+    try:
+        parsed = _AgentRecordTransactionInput.model_validate(raw_args)
+    except Exception as exc:
+        raise DomainValidationError(f"Invalid transaction arguments: {exc}") from exc
+
+    try:
+        pm = PaymentMethod(parsed.payment_method)
+    except ValueError:
+        pm = PaymentMethod.UPI
+
+    try:
+        amount = parsed.amount.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError) as exc:
+        raise DomainValidationError("Amount must be a valid positive number.") from exc
+
+    target_account = await _resolve_agent_target_account(
+        user=user,
+        session=session,
+        payment_method=pm,
+        hint=parsed.account_name_or_hint,
+    )
+    resolved_currency = (parsed.currency or user.default_currency or "INR").strip().upper()
+    resolved_category = resolve_category_filter(parsed.category)
+    occurred_at = parsed.occurred_at or datetime.now(UTC)
+
+    created = await TransactionService(session).create_transaction(
+        user,
+        TransactionCreate(
+            account_id=target_account.id,
+            direction=TransactionDirection(parsed.direction),
+            kind=TransactionKind(parsed.kind),
+            amount=amount,
+            currency=resolved_currency,
+            occurred_at=occurred_at,
+            merchant_name=parsed.merchant_name.strip() if parsed.merchant_name else None,
+            description=parsed.description.strip(),
+            category=resolved_category,
+            payment_method=pm,
+            status=TransactionStatus.POSTED,
+            adjust_account_balance=True,
+        ),
+    )
+    updated_account = await FinancialAccountRepository(session).get_by_id_for_user(
+        target_account.id,
+        user.id,
+        include_card=False,
+    )
+    updated_bal = (
+        str(updated_account.current_balance)
+        if updated_account is not None
+        else str(target_account.current_balance)
+    )
+    return ToolInvocationResult(
+        tool_name="record_transaction",
+        data_source="sql_ledger",
+        read_only=False,
+        executed_at=datetime.now(UTC),
+        source_summary=(
+            f"Recorded {created.transaction.direction.value} of "
+            f"{created.transaction.currency} {created.transaction.amount} "
+            f"on {target_account.name}"
+        ),
+        warnings=[],
+        data={
+            "transaction_id": str(created.transaction.id),
+            "account_id": str(target_account.id),
+            "account_name": target_account.name,
+            "account_type": target_account.account_type.value,
+            "updated_account_balance": updated_bal,
+            "amount": str(created.transaction.amount),
+            "currency": created.transaction.currency,
+            "direction": created.transaction.direction.value,
+            "kind": created.transaction.kind.value,
+            "category": created.transaction.category,
+            "merchant_name": created.transaction.merchant_name,
+            "description": created.transaction.description,
+            "payment_method": created.transaction.payment_method.value,
+            "occurred_at": created.transaction.occurred_at.isoformat(),
+        },
+    )
+
+
 def build_financial_agent_graph(
     *,
     user: User,
@@ -101,7 +329,7 @@ def build_financial_agent_graph(
     llm_client: GroqLLMClient,
 ) -> Any:
     """Compile a user-scoped LangGraph StateGraph coordinating SQL + RAG tools."""
-    openai_tools = registry.to_openai_tools()
+    openai_tools = [*registry.to_openai_tools(), _RECORD_TRANSACTION_OPENAI_TOOL]
 
     async def planner_node(state: AgentGraphState) -> dict[str, Any]:
         """Ask Groq whether to invoke tools or produce the final grounded answer."""
@@ -236,12 +464,19 @@ def build_financial_agent_graph(
                 continue
 
             try:
-                result = await registry.invoke(
-                    user=user,
-                    session=session,
-                    tool_name=tool_name,
-                    arguments=parsed_args,
-                )
+                if tool_name == "record_transaction":
+                    result = await _execute_agent_record_transaction(
+                        user=user,
+                        session=session,
+                        raw_args=parsed_args,
+                    )
+                else:
+                    result = await registry.invoke(
+                        user=user,
+                        session=session,
+                        tool_name=tool_name,
+                        arguments=parsed_args,
+                    )
                 if tool_name not in used_tools:
                     used_tools.append(tool_name)
                 if result.source_summary and result.source_summary not in sources:
@@ -408,9 +643,14 @@ def create_initial_agent_state(
     history_messages: Sequence[dict[str, Any]] | None = None,
     context_summary: dict[str, Any] | None = None,
     now: datetime | None = None,
+    default_currency: str = "INR",
 ) -> AgentGraphState:
     """Create initial LangGraph state with anchored system prompt, history, and question."""
-    system_prompt = build_agent_system_prompt(now=now, context_summary=context_summary)
+    system_prompt = build_agent_system_prompt(
+        now=now,
+        context_summary=context_summary,
+        default_currency=default_currency,
+    )
     prior_turns = list(history_messages) if history_messages else []
     return AgentGraphState(
         question=question.strip(),

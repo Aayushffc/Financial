@@ -236,6 +236,9 @@ class GmailClient:
                 async with self._client() as client:
                     response = await client.request(method, url, headers=headers, params=params)
             except httpx.HTTPError as exc:
+                if attempt < max_rate_limit_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
                 raise ExternalServiceError(
                     "Failed to communicate with Gmail API.",
                     details={"path": path, "reason": str(exc)},

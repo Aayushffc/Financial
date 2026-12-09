@@ -61,7 +61,9 @@ _ORDER_RE = re.compile(
 _PROMO_NEWSLETTER_RE = re.compile(
     r"\b(?:unsubscribe|view in browser|manage (?:email )?preferences|"
     r"split bills|try paytm|refer\s*(?:&|and)\s*earn|webinar|"
-    r"promo code|month-end valuation|mutual fund|retrenchment)\b",
+    r"promo code|month-end valuation|mutual fund|retrenchment|"
+    r"reservation reminder|security alert|new sign[- ]?in|"
+    r"was successfully delivered|was delivered superfast|your receipt from airbnb)\b",
     re.IGNORECASE,
 )
 
@@ -119,6 +121,17 @@ def classify_email_content(
     pdf_attached = has_attachments and any(
         name.lower().endswith(".pdf") for name in attachment_names
     )
+
+    if (
+        _PROMO_NEWSLETTER_RE.search(subject)
+        and not pdf_attached
+        and not known_sender
+    ):
+        return ClassificationResult(
+            classification=EmailClassification.IGNORED,
+            confidence=Decimal("0.940"),
+            reason="promotional_or_delivery_or_security_noise",
+        )
 
     if (
         _PROMO_NEWSLETTER_RE.search(combined)

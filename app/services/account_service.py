@@ -291,7 +291,15 @@ class AccountService:
         }
         promo_noise_re = re.compile(
             r"\b(?:split bills|webinar|mutual fund|valuation|retrenchment|"
-            r"building a custom|newsletter|unsubscribe|try paytm)\b",
+            r"building a custom|newsletter|unsubscribe|try paytm|"
+            r"reservation reminder|security alert|your receipt from|swiggy order|"
+            r"was successfully delivered|delivered superfast|order was received|"
+            r"premium payment)\b",
+            re.IGNORECASE,
+        )
+        bank_subject_re = re.compile(
+            r"\b(?:a/c|acct|account|bank|credit card|card\s+(?:no|ending|xx)|upi|"
+            r"neft|imps|statement)\b",
             re.IGNORECASE,
         )
         buckets: dict[str, _HintAccumulator] = {}
@@ -300,7 +308,9 @@ class AccountService:
             if rec.classification not in allowed_classifications and inferred_inst is None:
                 continue
             subject_str = (rec.subject or "").strip()
-            if promo_noise_re.search(subject_str) and inferred_inst is None:
+            if promo_noise_re.search(subject_str):
+                continue
+            if inferred_inst is None and not bank_subject_re.search(subject_str):
                 continue
 
             payload = rec.extracted_payload or {}

@@ -1,5 +1,6 @@
 """Async LLM client for structured extraction and advisory workflows (Groq)."""
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator
@@ -76,25 +77,59 @@ class GroqLLMClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        try:
-            async with self._client() as client:
-                response = await client.post(
-                    GROQ_CHAT_COMPLETIONS_URL,
-                    json=payload,
-                    headers=headers,
-                )
-        except httpx.HTTPError as exc:
-            raise ExternalServiceError(
-                "Failed to reach Groq LLM endpoint.",
-                details={"reason": str(exc)},
-            ) from exc
+        max_retries = 2
+        response: httpx.Response | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                async with self._client() as client:
+                    response = await client.post(
+                        GROQ_CHAT_COMPLETIONS_URL,
+                        json=payload,
+                        headers=headers,
+                    )
+            except httpx.HTTPError as exc:
+                if attempt < max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise ExternalServiceError(
+                    "Failed to reach Groq LLM endpoint.",
+                    details={"reason": str(exc)},
+                ) from exc
 
-        if response.status_code >= 400:
+            if response.status_code < 400:
+                break
+
+            is_transient = response.status_code in {429, 500, 502, 503, 504}
+            if is_transient and attempt < max_retries:
+                retry_after = response.headers.get("Retry-After")
+                delay = 0.75 * (2**attempt)
+                if retry_after:
+                    try:
+                        delay = min(max(float(retry_after), 0.25), 5.0)
+                    except ValueError:
+                        pass
+                await asyncio.sleep(delay)
+                continue
+
+            err_msg: str | None = None
+            try:
+                err_body = response.json()
+                if isinstance(err_body, dict) and isinstance(err_body.get("error"), dict):
+                    raw_msg = err_body["error"].get("message")
+                    if isinstance(raw_msg, str):
+                        err_msg = raw_msg
+            except ValueError:
+                err_msg = None
+
+            details: dict[str, Any] = {"status_code": response.status_code}
+            if err_msg:
+                details["groq_error"] = err_msg
             raise ExternalServiceError(
                 "Groq LLM request failed.",
-                details={"status_code": response.status_code},
+                details=details,
             )
 
+        assert response is not None
         body = response.json()
         choices = body.get("choices") if isinstance(body, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

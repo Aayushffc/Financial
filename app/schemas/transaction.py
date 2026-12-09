@@ -103,6 +103,7 @@ class TransactionCreate(BaseModel):
     status: TransactionStatus = TransactionStatus.POSTED
     notes: str | None = None
     source: TransactionSourceCreate | None = None
+    adjust_account_balance: bool | None = None
 
     @field_validator("currency")
     @classmethod

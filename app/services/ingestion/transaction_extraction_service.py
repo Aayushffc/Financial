@@ -61,12 +61,45 @@ _REF_RE = re.compile(
     r"[:\s#-]*([A-Za-z0-9]{6,32})",
     re.IGNORECASE,
 )
-_MERCHANT_RE = re.compile(
-    r"(?:\bat\b|\btowards\b|\bto\b|\bmerchant\s*:|\binfo\s*:)\s*"
-    r"([A-Za-z0-9&._@/' -]{2,60}?)"
-    r"(?=\s+(?:on|via|using|from|for|ref|upi|avl|if|not|$)|[.,;\n]|$)",
+_MERCHANT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:merchant(?:\s+name)?|payee|beneficiary|info)\s*[:\-]\s*"
+        r"([A-Za-z0-9&._@/' -]{2,60}?)"
+        r"(?=\s+(?:on|via|using|from|for|ref|upi|avl|if|not|$)|[.,;\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:spent|debited|paid|charged)\s+(?:rs\.?|inr|₹)?[\d,.\s]*(?:on|via|using|from)?[^.\n]{0,55}?"
+        r"\b(?:at|towards|to)\s+([A-Za-z0-9&._@/' -]{2,60}?)"
+        r"(?=\s+(?:on|via|using|from|for|ref|upi|avl|if|not|$)|[.,;\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:paid\s+to|transferred\s+to|sent\s+to)\s+([A-Za-z0-9&._@/' -]{2,60}?)"
+        r"(?=\s+(?:on|via|using|from|for|ref|upi|avl|if|not|$)|[.,;\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b([a-zA-Z0-9._-]{2,40}@[a-zA-Z]{3,20})\b"),
+)
+_BOILERPLATE_MERCHANT_RE = re.compile(
+    r"\b(?:help you|inform you|read secure|secure banking|preferred language|"
+    r"more opportunities|service to you|protect your|credit score|view details|"
+    r"check your|transaction details|your account|click here|know more|"
+    r"report fraud|dear customer|customer|unsubscribe|under|"
+    r"is credited|debited by|card no|account no)\b",
     re.IGNORECASE,
 )
+
+
+def _is_valid_merchant_candidate(candidate: str) -> bool:
+    lowered = candidate.strip().lower()
+    if len(lowered) < 2 or lowered in {"you", "rs", "inr", "upi", "bank", "card"}:
+        return False
+    if lowered.startswith(("your ", "a/c", "account", "rs ", "inr ", "the ", "our ")):
+        return False
+    if _BOILERPLATE_MERCHANT_RE.search(lowered):
+        return False
+    return True
 
 _DATE_FORMATS = (
     "%d-%m-%Y",
@@ -228,11 +261,38 @@ def extract_transaction_deterministic(
     reference_number = ref_match.group(1) if ref_match else None
 
     merchant_name: str | None = None
-    for match in _MERCHANT_RE.finditer(text):
-        candidate = re.sub(r"\s+", " ", match.group(1)).strip(" -:/")
-        if candidate and not candidate.lower().startswith(("your ", "a/c", "account", "rs", "inr")):
-            merchant_name = candidate[:160]
+    for pat in _MERCHANT_PATTERNS:
+        for match in pat.finditer(text):
+            candidate = re.sub(r"\s+", " ", match.group(1)).strip(" -:/")
+            if _is_valid_merchant_candidate(candidate):
+                merchant_name = candidate[:160]
+                break
+        if merchant_name is not None:
             break
+
+    if record.classification == EmailClassification.STATEMENT:
+        occurred_at = (
+            record.received_at.replace(tzinfo=UTC)
+            if record.received_at.tzinfo is None
+            else record.received_at.astimezone(UTC)
+        )
+        return ExtractedTransactionCandidate(
+            amount=None,
+            currency="INR",
+            direction=None,
+            kind=None,
+            occurred_at=occurred_at,
+            merchant_name=None,
+            payment_method="credit_card" if "card" in text.lower() else None,
+            account_hint=account_hint,
+            reference_number=None,
+            due_date=due_date,
+            total_due=total_due,
+            minimum_due=minimum_due,
+            available_balance=available_balance,
+            extraction_method="deterministic",
+            confidence=0.85 if (account_hint or total_due or due_date) else 0.5,
+        )
 
     direction, kind = _infer_direction_and_kind(record.classification, text)
     payment_method = _infer_payment_method(record.classification, text)
@@ -299,20 +359,32 @@ class TransactionExtractionService:
             return record
 
         candidate = extract_transaction_deterministic(record)
-        needs_llm = candidate.amount is None or (
-            candidate.merchant_name is None
-            and record.classification
+        needs_llm = (
+            candidate.amount is None
+            or candidate.merchant_name is None
+            or candidate.confidence < 0.85
+            or record.classification
             in {
-                EmailClassification.BANK_ALERT,
-                EmailClassification.CARD_ALERT,
-                EmailClassification.UPI_ALERT,
                 EmailClassification.ORDER_RECEIPT,
                 EmailClassification.OTHER,
             }
         )
 
-        if use_llm_fallback and needs_llm and self.llm_client.is_configured:
-            candidate = await self._enrich_with_llm(record, candidate)
+        if (
+            use_llm_fallback
+            and needs_llm
+            and record.classification != EmailClassification.STATEMENT
+            and self.llm_client.is_configured
+        ):
+            is_tx, enriched = await self._enrich_with_llm(record, candidate)
+            if not is_tx:
+                record.classification = EmailClassification.IGNORED
+                record.classification_reason = "llm_non_transaction_filtered"
+                record.processing_status = RecordProcessingStatus.IGNORED
+                record.extracted_payload = None
+                record.error_message = None
+                return record
+            candidate = enriched
 
         record.extracted_payload = candidate.model_dump(mode="json")
         record.processing_status = RecordProcessingStatus.EXTRACTED
@@ -323,14 +395,19 @@ class TransactionExtractionService:
         self,
         record: RawFinancialRecord,
         base: ExtractedTransactionCandidate,
-    ) -> ExtractedTransactionCandidate:
+    ) -> tuple[bool, ExtractedTransactionCandidate]:
         system_prompt = (
-            "Extract structured financial transaction details from the email below. "
-            "Return JSON with keys: amount (number or null), currency (3-letter code), "
+            "You classify and extract structured financial transaction data from emails. "
+            "Set is_financial_transaction=false for marketing promos, split-bill ads, newsletters, "
+            "webinars, OTP codes, mutual fund commentary, or emails that do NOT represent a real "
+            "monetary payment, debit, credit, transfer, refund, or invoice/bill charge. "
+            "Return JSON with keys: is_financial_transaction (boolean), "
+            "amount (number or null), currency (3-letter code), "
             "direction ('debit'|'credit'|null), "
             "kind ('expense'|'income'|'transfer'|'card_payment'|'refund'|null), "
-            "merchant_name (string or null), payment_method "
-            "('upi'|'credit_card'|'debit_card'|'net_banking'|'auto_debit'|'bank_transfer'|null), "
+            "merchant_name (clean brand/payee name or null, never a date), "
+            "payment_method ('upi'|'credit_card'|'debit_card'|'net_banking'|"
+            "'auto_debit'|'bank_transfer'|null), "
             "account_hint (last 4 digits string or null), reference_number (string or null)."
         )
         body = (record.raw_content or record.snippet or "")[:3000]
@@ -345,6 +422,9 @@ class TransactionExtractionService:
             user_prompt=user_prompt,
         )
 
+        if llm_data.get("is_financial_transaction") is False:
+            return False, base
+
         merged = base.model_copy(deep=True)
         if merged.amount is None and llm_data.get("amount") is not None:
             merged.amount = _parse_decimal(str(llm_data["amount"]))
@@ -358,8 +438,10 @@ class TransactionExtractionService:
             "refund",
         }:
             merged.kind = llm_data["kind"]
-        if merged.merchant_name is None and isinstance(llm_data.get("merchant_name"), str):
-            merged.merchant_name = llm_data["merchant_name"].strip()[:160] or None
+        if isinstance(llm_data.get("merchant_name"), str):
+            clean_llm_merch = llm_data["merchant_name"].strip()[:160]
+            if clean_llm_merch and (merged.merchant_name is None or base.confidence < 0.85):
+                merged.merchant_name = clean_llm_merch
         if merged.payment_method is None and llm_data.get("payment_method") in {
             "upi",
             "credit_card",
@@ -375,8 +457,8 @@ class TransactionExtractionService:
             merged.reference_number = llm_data["reference_number"].strip()[:64] or None
 
         merged.extraction_method = "hybrid" if base.amount is not None else "llm_groq"
-        merged.confidence = max(merged.confidence, 0.75 if merged.amount is not None else 0.3)
-        return merged
+        merged.confidence = max(merged.confidence, 0.8 if merged.amount is not None else 0.35)
+        return True, merged
 
     async def extract_pending_records(
         self,

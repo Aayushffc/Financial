@@ -243,3 +243,33 @@ class AttachmentInspectionResponse(BaseModel):
     is_password_protected: bool
     password_hint: str | None = None
     summary_details: dict[str, Any]
+
+
+class RecordIgnoreBatchRequest(BaseModel):
+    """Mark multiple raw email records as ignored junk."""
+
+    record_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+
+
+class RecordIgnoreBatchResponse(BaseModel):
+    """Summary of raw email records marked ignored."""
+
+    ignored_count: int
+
+
+class SmartProcessRequest(BaseModel):
+    """Run deterministic classification plus AI/rule extraction across pending raw emails."""
+
+    connection_id: uuid.UUID | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+    use_llm_fallback: bool = True
+
+
+class SmartProcessResponse(BaseModel):
+    """Combined counts from classification, AI junk filtering, and extraction."""
+
+    classified_count: int
+    extracted_count: int
+    ignored_count: int
+    failed_count: int
+    items: list[RawFinancialRecordResponse] = Field(default_factory=list)

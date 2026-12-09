@@ -124,7 +124,7 @@ _GATEWAY_PREFIXES_RE = re.compile(
     re.IGNORECASE,
 )
 _VPA_RE = re.compile(r"\b[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\b")
-_REF_PATTERNS: tuple[re.Pattern[str], ...] = (
+_REF_PATTERNS: tuple[re.Pattern[str], ...] = ( 
     re.compile(
         r"(?:upi\s+(?:ref(?:\s*no\.?)?|rrn|id|txn)|utr|rrn|"
         r"ref(?:erence)?\s*(?:no\.?|id|#)|txn\s*(?:id|no\.?)|auth\s*code)"
@@ -148,6 +148,12 @@ _MASKED_PAN_RE = re.compile(r"\b\d{4}[*xX]{4,8}\d{4}\b|\b[*xX]{2,}\d{4}\b")
 _TRAILING_STORE_ID_RE = re.compile(r"(?:\s*[#*]\s*[A-Za-z0-9-]+)+$")
 _DOMAIN_SUFFIX_RE = re.compile(r"\.(?:com|in|co\.in|net|org)\b", re.IGNORECASE)
 _IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
+_BOILERPLATE_MERCHANT_RE = re.compile(
+    r"\b(?:help you|inform you|read secure|secure banking|preferred language|"
+    r"more opportunities|service to you|protect your|check your|"
+    r"transaction details|is credited|debited by)\b",
+    re.IGNORECASE,
+)
 _BANK_NOISE_TOKENS: frozenset[str] = frozenset(
     {
         "upi",
@@ -400,7 +406,7 @@ def clean_merchant_name(
         if tok.lower() not in {"in", "ind", "bangalore", "bengaluru", "mumbai", "delhi", "gurgaon"}
     ]
     cleaned = " ".join(tokens).strip()
-    if not cleaned:
+    if not cleaned or _BOILERPLATE_MERCHANT_RE.search(cleaned):
         return None
 
     lowered = cleaned.lower()

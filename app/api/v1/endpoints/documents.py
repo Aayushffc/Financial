@@ -1,9 +1,10 @@
 """API endpoints for Financial Document Intelligence, Gemini embeddings, and hybrid search."""
 
+import re
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.api.dependencies import CurrentUser, DbSession
 from app.models.email_attachment import AttachmentProcessingStatus
@@ -213,6 +214,30 @@ async def ingest_email_attachment(
         current_user,
         attachment_id,
         payload or EmailAttachmentIngestRequest(),
+    )
+
+
+@router.post(
+    "/email-attachments/{attachment_id}/view",
+    summary="Fetch a Gmail attachment in memory (optionally decrypting PDF) for inline viewing",
+)
+async def view_email_attachment(
+    attachment_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: DocumentServiceDep,
+    payload: EmailAttachmentIngestRequest | None = None,
+) -> Response:
+    """Download Gmail attachment bytes in memory and stream inline without disk writes."""
+    raw_bytes, mime_type, filename = await service.download_email_attachment(
+        current_user,
+        attachment_id,
+        password=payload.password if payload is not None else None,
+    )
+    safe_name = re.sub(r'[^A-Za-z0-9._-]+', "_", filename).strip("_") or "document.pdf"
+    return Response(
+        content=raw_bytes,
+        media_type=mime_type,
+        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
 
 
