@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.logging import setup_logging
 from app.db.session import check_db_connection, dispose_engine
 from app.services.ingestion.gmail_sync_worker import run_worker_with_engine_cleanup
+from app.services.ingestion.worker_health_server import run_worker_service
 
 logger = logging.getLogger("app.cli")
 
@@ -178,12 +179,21 @@ def _handle_db_current(_args: argparse.Namespace) -> int:
 
 
 def _handle_worker(args: argparse.Namespace) -> int:
-    asyncio.run(
-        run_worker_with_engine_cleanup(
-            poll_interval=args.poll_interval,
-            once=args.once,
+    if args.health_server:
+        asyncio.run(
+            run_worker_service(
+                poll_interval=args.poll_interval,
+                host=args.health_host,
+                port=args.health_port,
+            )
         )
-    )
+    else:
+        asyncio.run(
+            run_worker_with_engine_cleanup(
+                poll_interval=args.poll_interval,
+                once=args.once,
+            )
+        )
     return 0
 
 
@@ -236,6 +246,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--once",
         action="store_true",
         help="Process at most one available job and exit.",
+    )
+    worker_parser.add_argument(
+        "--health-server",
+        action="store_true",
+        help="Serve an HTTP health endpoint alongside the worker loop.",
+    )
+    worker_parser.add_argument(
+        "--health-host",
+        default="0.0.0.0",
+        help="Host for the optional worker health server.",
+    )
+    worker_parser.add_argument(
+        "--health-port",
+        type=int,
+        default=settings.PORT,
+        help="Port for the optional worker health server.",
     )
     worker_parser.set_defaults(handler=_handle_worker)
 

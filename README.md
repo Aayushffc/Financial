@@ -80,6 +80,37 @@ A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & 
    the configured Gmail search query and continues through all matching pages; the existing
    `POST /api/v1/ingestion/gmail/sync` endpoint remains synchronous and capped at 500 messages.
 
+## Render Deployment
+
+The backend includes a `Dockerfile` and `render.yaml` Blueprint for two Render Web Services:
+
+- **API** runs `uvicorn` and uses `/api/v1/health` for its health check.
+- **Worker** runs the PostgreSQL-backed job poller and a lightweight `/health` HTTP endpoint
+  on Render's `PORT`.
+
+To deploy:
+
+1. Connect the backend repository to Render and deploy using the Blueprint in `render.yaml`.
+   Both services use the same Docker image and shared environment variable group.
+2. Set `DATABASE_URL` to your Neon PostgreSQL connection string. Use Neon's pooled connection
+   string for these long-running services and include `sslmode=require`; the application
+   normalizes Neon/libpq URL parameters for `asyncpg`.
+3. Set `CORS_ORIGINS` as a JSON array containing the deployed frontend origin, for example
+   `["https://your-frontend.onrender.com"]`.
+4. Configure any needed API credentials in the shared environment group or on both services.
+   `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` must be set together. Set
+   `GMAIL_REDIRECT_URI` to the API service's public URL plus
+   `/api/v1/integrations/gmail/callback` when Gmail integration is enabled.
+5. After setting the environment variables, run migrations once from the API service shell:
+
+   ```bash
+   uv run --no-sync finance db migrate
+   ```
+
+Use an always-on Render instance for the worker so it can continuously poll for jobs. The
+worker health endpoint reports process liveness; it does not replace checking the database.
+The API also exposes `/api/v1/health/db` for database connectivity checks.
+
 ## Quality Checks
 
 ```bash
