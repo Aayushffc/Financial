@@ -66,7 +66,7 @@ _BUILTIN_MERCHANT_CATALOG: tuple[CatalogMerchantEntry, ...] = (
         "Blinkit", "blinkit", "Groceries", "Quick Commerce", ("blinkit", "grofers")
     ),
     CatalogMerchantEntry(
-        "Zepto", "zepto", "Groceries", "Quick Commerce", ("zepto", "kiranakart")
+        "Zepto", "zepto", "Groceries", "Quick Commerce", ("zepto", "zeptonow", "kiranakart")
     ),
     CatalogMerchantEntry(
         "DMart", "dmart", "Groceries", "Supermarket", ("dmart", "avenuesupermarts")
@@ -489,6 +489,22 @@ class MerchantService:
         await self.merchant_repo.refresh(target, attribute_names=["updated_at"])
         return _serialize_merchant(target, aliases=target_aliases)
 
+    async def _refresh_alias_state(self, alias: MerchantAlias) -> None:
+        """Reload DB-managed timestamps after flush/insert."""
+        refresh_fn = getattr(self.alias_repo, "refresh", None)
+        if callable(refresh_fn):
+            await refresh_fn(alias, attribute_names=["created_at", "updated_at"])
+
+    async def _refresh_merchant_state(self, merchant: Merchant) -> None:
+        """Reload DB-managed merchant & alias timestamps after flush/insert."""
+        refresh_fn = getattr(self.merchant_repo, "refresh", None)
+        if callable(refresh_fn):
+            await refresh_fn(merchant, attribute_names=["created_at", "updated_at"])
+        alias_list = merchant.__dict__.get("aliases")
+        if isinstance(alias_list, list):
+            for alias in alias_list:
+                await self._refresh_alias_state(alias)
+
     async def _record_alias_if_new(
         self,
         *,
@@ -508,6 +524,7 @@ class MerchantService:
             if existing.merchant_id == merchant.id and increment_usage:
                 existing.match_count += 1
                 await self.alias_repo.flush()
+                await self._refresh_alias_state(existing)
             return False
 
         alias = MerchantAlias(
@@ -520,6 +537,7 @@ class MerchantService:
             match_count=1,
         )
         await self.alias_repo.add(alias)
+        await self._refresh_alias_state(alias)
         merchant.aliases = [*list(merchant.aliases), alias]
         return True
 
@@ -558,6 +576,8 @@ class MerchantService:
                     alias.match_count += 1
                     merchant.transaction_count += 1
                     await self.merchant_repo.flush()
+                    await self._refresh_alias_state(alias)
+                await self._refresh_merchant_state(merchant)
                 confidence = Decimal("0.990") if merchant.is_user_confirmed else Decimal("0.970")
                 return MerchantResolutionResponse(
                     merchant=_serialize_merchant(merchant),
@@ -594,6 +614,7 @@ class MerchantService:
                         confidence=Decimal("0.950"),
                         increment_usage=payload.increment_usage,
                     )
+                await self._refresh_merchant_state(canonical_match)
                 return MerchantResolutionResponse(
                     merchant=_serialize_merchant(canonical_match),
                     merchant_id=canonical_match.id,
@@ -634,6 +655,7 @@ class MerchantService:
                     confidence=score,
                     increment_usage=payload.increment_usage,
                 )
+            await self._refresh_merchant_state(best_user_merchant)
             return MerchantResolutionResponse(
                 merchant=_serialize_merchant(best_user_merchant),
                 merchant_id=best_user_merchant.id,
@@ -671,6 +693,7 @@ class MerchantService:
                         confidence=score,
                         increment_usage=payload.increment_usage,
                     )
+                await self._refresh_merchant_state(existing_cat_merchant)
                 return MerchantResolutionResponse(
                     merchant=_serialize_merchant(existing_cat_merchant),
                     merchant_id=existing_cat_merchant.id,
@@ -720,6 +743,7 @@ class MerchantService:
                 confidence=score,
                 increment_usage=False,
             )
+            await self._refresh_merchant_state(new_merchant)
             return MerchantResolutionResponse(
                 merchant=_serialize_merchant(new_merchant),
                 merchant_id=new_merchant.id,
@@ -772,6 +796,7 @@ class MerchantService:
             confidence=Decimal("0.700"),
             increment_usage=False,
         )
+        await self._refresh_merchant_state(new_merchant)
         return MerchantResolutionResponse(
             merchant=_serialize_merchant(new_merchant),
             merchant_id=new_merchant.id,

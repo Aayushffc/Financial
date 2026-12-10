@@ -15,7 +15,14 @@ from app.schemas.statement import (
     StatementCreateResponse,
     StatementFromAttachmentRequest,
     StatementFromAttachmentResponse,
+    StatementImportCommitRequest,
+    StatementImportCommitResponse,
+    StatementImportJobQueuedResponse,
+    StatementImportJobStatusResponse,
+    StatementImportPreviewRequest,
+    StatementImportPreviewResponse,
     StatementListResponse,
+    StatementPreviewAttachmentRequest,
     StatementReconciliationResponse,
     StatementResponse,
     StatementUpdate,
@@ -25,6 +32,7 @@ from app.schemas.transaction_match import (
     StatementReconcileLinesRequest,
     StatementReconcileLinesResponse,
 )
+from app.services.statement_import_service import StatementImportService
 from app.services.statement_service import StatementService
 from app.services.transaction_match_service import TransactionMatchService
 
@@ -41,7 +49,16 @@ def get_match_service_for_statement(session: DbSession) -> TransactionMatchServi
     return TransactionMatchService(session)
 
 
+def get_statement_import_service(session: DbSession) -> StatementImportService:
+    """Provide a StatementImportService bound to the active request DB session."""
+    return StatementImportService(session)
+
+
 StatementServiceDep = Annotated[StatementService, Depends(get_statement_service)]
+StatementImportServiceDep = Annotated[
+    StatementImportService,
+    Depends(get_statement_import_service),
+]
 StatementMatchServiceDep = Annotated[
     TransactionMatchService,
     Depends(get_match_service_for_statement),
@@ -131,6 +148,116 @@ async def import_statement_from_email_attachment(
 ) -> StatementFromAttachmentResponse:
     """Parse a synced email PDF statement in memory and index into Statements + RAG."""
     return await service.import_from_email_attachment(current_user, attachment_id, payload)
+
+
+@router.post(
+    "/import/preview",
+    response_model=StatementImportPreviewResponse,
+    summary="Parse CSV/PDF statement, auto-detect account, validate math & preview ledger import",
+)
+async def preview_statement_import(
+    payload: StatementImportPreviewRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportPreviewResponse:
+    """Parse uploaded CSV/PDF bytes (handling PDF passwords), detect account, and preview rows."""
+    return await service.preview_import(current_user, payload)
+
+
+@router.post(
+    "/import/preview-attachment/{attachment_id}",
+    response_model=StatementImportPreviewResponse,
+    summary="Download a synced Gmail PDF/CSV statement attachment and preview full ledger import",
+)
+async def preview_gmail_attachment_import(
+    attachment_id: uuid.UUID,
+    payload: StatementPreviewAttachmentRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportPreviewResponse:
+    """Download a Gmail statement attachment in memory and preview line-level import."""
+    return await service.preview_from_email_attachment(
+        current_user,
+        attachment_id,
+        account_id=payload.account_id,
+        password=payload.password,
+        use_llm=payload.use_llm,
+    )
+
+
+@router.post(
+    "/import/commit",
+    response_model=StatementImportCommitResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Commit approved statement import: upsert account, reconcile email matches & post rows",
+)
+async def commit_statement_import(
+    payload: StatementImportCommitRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportCommitResponse:
+    """Create or update the matched account and commit statement-first transactions."""
+    return await service.commit_import(current_user, payload)
+
+
+@router.post(
+    "/import/preview-job",
+    response_model=StatementImportJobQueuedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue statement parsing & validation on the background worker",
+)
+async def queue_statement_preview_job(
+    payload: StatementImportPreviewRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportJobQueuedResponse:
+    """Queue CSV/PDF parsing + normalization to run in ``uv run finance worker``."""
+    return await service.queue_preview_job(current_user, payload)
+
+
+@router.post(
+    "/import/preview-attachment-job/{attachment_id}",
+    response_model=StatementImportJobQueuedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue synced Gmail PDF statement preview on the background worker",
+)
+async def queue_attachment_preview_job(
+    attachment_id: uuid.UUID,
+    payload: StatementPreviewAttachmentRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportJobQueuedResponse:
+    """Queue Gmail attachment statement parsing to run in ``uv run finance worker``."""
+    return await service.queue_attachment_preview_job(current_user, attachment_id, payload)
+
+
+@router.post(
+    "/import/commit-job",
+    response_model=StatementImportJobQueuedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue approved statement ledger import & RAG indexing on the background worker",
+)
+async def queue_statement_commit_job(
+    payload: StatementImportCommitRequest,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportJobQueuedResponse:
+    """Queue ledger commit + RAG embedding to run in ``uv run finance worker``."""
+    return await service.queue_commit_job(current_user, payload)
+
+
+@router.get(
+    "/import/jobs/{job_id}",
+    response_model=StatementImportJobStatusResponse,
+    summary="Poll background statement import job status and result",
+)
+async def get_statement_import_job(
+    job_id: uuid.UUID,
+    current_user: CurrentUser,
+    service: StatementImportServiceDep,
+) -> StatementImportJobStatusResponse:
+    """Poll worker status and retrieve parsed preview or commit summary once completed."""
+    return await service.get_import_job_status(current_user, job_id)
 
 
 @router.get(

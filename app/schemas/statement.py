@@ -8,7 +8,9 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.financial_account import AccountType
+from app.models.ingestion_job import IngestionJobStatus
 from app.models.statement import StatementProcessingStatus, StatementType
+from app.models.transaction import PaymentMethod, TransactionDirection, TransactionKind
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -194,6 +196,14 @@ class StatementFromAttachmentRequest(BaseModel):
     use_llm: bool = True
 
 
+class StatementPreviewAttachmentRequest(BaseModel):
+    """Optional overrides/password to preview a synced Gmail PDF/CSV statement attachment."""
+
+    account_id: uuid.UUID | None = None
+    password: str | None = None
+    use_llm: bool = True
+
+
 class StatementFromAttachmentResponse(BaseModel):
     """Outcome of parsing and registering a Gmail statement attachment."""
 
@@ -202,3 +212,196 @@ class StatementFromAttachmentResponse(BaseModel):
     parsed_by: str
     rag_document_id: uuid.UUID | None = None
     embedded_chunks: int = 0
+
+
+class StatementDetectedAccount(BaseModel):
+    """Detected or matched account metadata extracted from a statement file."""
+
+    matched_account_id: uuid.UUID | None = None
+    matched_account_name: str | None = None
+    action: str  # "use_existing" | "create_new"
+    suggested_name: str
+    account_type: AccountType
+    institution: str | None = None
+    masked_number: str | None = None
+    last_four_digits: str | None = None
+    currency: str = "INR"
+    credit_limit: Decimal | None = None
+    current_balance: Decimal | None = None
+
+
+class StatementValidationSummary(BaseModel):
+    """Mathematical balance, running-continuity, and duplicate validation report."""
+
+    status: str  # "balanced" | "discrepancy" | "unverified"
+    opening_balance: Decimal | None = None
+    closing_balance: Decimal | None = None
+    computed_closing_balance: Decimal | None = None
+    discrepancy: Decimal | None = None
+    total_debits: Decimal
+    total_credits: Decimal
+    line_count: int
+    running_balance_mismatches: int = 0
+    already_imported_lines: int = 0
+    matched_gmail_lines: int = 0
+    new_lines: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class StatementPreviewLine(BaseModel):
+    """Parsed, normalized, and pre-matched statement transaction row for review."""
+
+    row_index: int
+    occurred_at: date
+    description: str
+    cleaned_description: str
+    merchant_name: str | None = None
+    amount: Decimal
+    currency: str = "INR"
+    direction: TransactionDirection
+    kind: TransactionKind
+    payment_method: PaymentMethod
+    category: str | None = None
+    subcategory: str | None = None
+    reference_number: str | None = None
+    balance: Decimal | None = None
+    external_ref: str
+    reconcile_status: str  # "new" | "matched_email" | "already_imported"
+    matched_transaction_id: uuid.UUID | None = None
+    matched_transaction_merchant: str | None = None
+    matched_transaction_description: str | None = None
+    include: bool = True
+
+
+class StatementImportPreviewRequest(BaseModel):
+    """Upload base64 CSV or PDF statement bytes to parse, detect account, and preview import."""
+
+    file_name: str = Field(min_length=1, max_length=255)
+    content_base64: str = Field(min_length=1)
+    account_id: uuid.UUID | None = None
+    password: str | None = None
+    use_llm: bool = True
+
+
+class StatementImportPreviewResponse(BaseModel):
+    """Dry-run statement import analysis before committing to the canonical ledger."""
+
+    status: str  # "ready" | "password_required" | "duplicate_file"
+    is_password_protected: bool = False
+    invalid_password: bool = False
+    error_message: str | None = None
+    file_name: str
+    file_format: str
+    file_hash: str
+    parsed_by: str
+    page_count: int | None = None
+    duplicate_statement_id: uuid.UUID | None = None
+    email_attachment_id: uuid.UUID | None = None
+    statement_type: StatementType
+    statement_period_start: date | None = None
+    statement_period_end: date | None = None
+    due_date: date | None = None
+    minimum_due: Decimal | None = None
+    detected_account: StatementDetectedAccount | None = None
+    validation: StatementValidationSummary | None = None
+    lines: list[StatementPreviewLine] = Field(default_factory=list)
+
+
+class StatementImportCommitLine(BaseModel):
+    """User-confirmed statement line payload written during commit."""
+
+    row_index: int
+    occurred_at: date
+    description: str
+    cleaned_description: str | None = None
+    merchant_name: str | None = None
+    amount: Decimal = Field(gt=Decimal("0"), max_digits=14, decimal_places=2)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    direction: TransactionDirection
+    kind: TransactionKind = TransactionKind.EXPENSE
+    payment_method: PaymentMethod = PaymentMethod.BANK_TRANSFER
+    category: str | None = None
+    subcategory: str | None = None
+    reference_number: str | None = None
+    external_ref: str = Field(min_length=1, max_length=255)
+    matched_transaction_id: uuid.UUID | None = None
+    include: bool = True
+
+
+class StatementImportCommitRequest(BaseModel):
+    """Confirm statement metadata, target/auto-created account, and lines to import."""
+
+    file_name: str = Field(min_length=1, max_length=255)
+    content_base64: str | None = None
+    file_hash: str | None = None
+    email_attachment_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    create_account: bool = False
+    account_name: str | None = Field(default=None, max_length=120)
+    account_type: AccountType = AccountType.BANK
+    institution: str | None = Field(default=None, max_length=120)
+    masked_number: str | None = Field(default=None, max_length=16)
+    last_four_digits: str | None = Field(default=None, max_length=4)
+    currency: str = Field(default="INR", min_length=3, max_length=3)
+    credit_limit: Decimal | None = Field(
+        default=None, gt=Decimal("0"), max_digits=14, decimal_places=2
+    )
+    statement_type: StatementType = StatementType.BANK
+    statement_period_start: date | None = None
+    statement_period_end: date | None = None
+    opening_balance: Decimal | None = Field(default=None, max_digits=14, decimal_places=2)
+    closing_balance: Decimal | None = Field(default=None, max_digits=14, decimal_places=2)
+    total_debits: Decimal | None = Field(
+        default=None, ge=Decimal("0"), max_digits=14, decimal_places=2
+    )
+    total_credits: Decimal | None = Field(
+        default=None, ge=Decimal("0"), max_digits=14, decimal_places=2
+    )
+    due_date: date | None = None
+    minimum_due: Decimal | None = Field(
+        default=None, ge=Decimal("0"), max_digits=14, decimal_places=2
+    )
+    update_account_balance: bool = True
+    index_rag: bool = True
+    password: str | None = None
+    lines: list[StatementImportCommitLine] = Field(default_factory=list)
+
+
+class StatementImportCommitResponse(BaseModel):
+    """Outcome of committing a parsed bank/card statement to the ledger."""
+
+    statement: StatementResponse
+    account_id: uuid.UUID
+    account_created: bool
+    account_updated: bool
+    created_transactions: int
+    matched_email_transactions: int
+    skipped_already_imported: int
+    rag_document_id: uuid.UUID | None = None
+    embedded_chunks: int = 0
+
+
+class StatementImportJobQueuedResponse(BaseModel):
+    """Acknowledgement returned when queuing statement parse or commit to the background worker."""
+
+    job_id: uuid.UUID
+    status: IngestionJobStatus
+    action: str  # "preview" | "commit"
+    created_at: datetime
+
+
+class StatementImportJobStatusResponse(BaseModel):
+    """Live worker job status and completed preview or commit result."""
+
+    job_id: uuid.UUID
+    status: IngestionJobStatus
+    action: str | None = None
+    messages_discovered: int = 0
+    messages_processed: int = 0
+    messages_skipped: int = 0
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    preview_result: StatementImportPreviewResponse | None = None
+    commit_result: StatementImportCommitResponse | None = None

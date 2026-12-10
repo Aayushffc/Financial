@@ -127,7 +127,11 @@ class IngestionJobRepository(BaseRepository[IngestionJob]):
             select(IngestionJob)
             .where(
                 IngestionJob.job_type.in_(
-                    [IngestionJobType.INITIAL_SYNC, IngestionJobType.MANUAL_SYNC]
+                    [
+                        IngestionJobType.INITIAL_SYNC,
+                        IngestionJobType.MANUAL_SYNC,
+                        IngestionJobType.STATEMENT_UPLOAD,
+                    ]
                 ),
                 or_(
                     IngestionJob.status == IngestionJobStatus.PENDING,

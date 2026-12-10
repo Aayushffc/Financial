@@ -6,10 +6,11 @@ import uuid
 
 from app.core.exceptions import AppError, NotFoundError
 from app.db.session import async_session_factory, dispose_engine
-from app.models.ingestion_job import IngestionJob, IngestionJobStatus
+from app.models.ingestion_job import IngestionJob, IngestionJobStatus, IngestionJobType
 from app.models.user import User
 from app.repositories.ingestion_job_repository import IngestionJobRepository
 from app.services.ingestion.email_sync_service import EmailSyncService
+from app.services.statement_import_service import StatementImportService
 
 logger = logging.getLogger("app.ingestion.worker")
 
@@ -48,13 +49,19 @@ async def _process_job(job_id: uuid.UUID) -> None:
     async with async_session_factory() as session:
         job = await session.get(IngestionJob, job_id)
         if job is None:
-            raise NotFoundError("Claimed Gmail sync job no longer exists.")
-        if job.connection_id is None:
-            raise NotFoundError("Claimed Gmail sync job has no connection.")
+            raise NotFoundError("Claimed worker job no longer exists.")
 
         user = await session.get(User, job.user_id)
         if user is None:
-            raise NotFoundError("Gmail sync job owner no longer exists.")
+            raise NotFoundError("Worker job owner no longer exists.")
+
+        if job.job_type == IngestionJobType.STATEMENT_UPLOAD:
+            await StatementImportService(session).execute_queued_statement_job(user, job)
+            logger.info("Completed background statement job %s", job_id)
+            return
+
+        if job.connection_id is None:
+            raise NotFoundError("Claimed Gmail sync job has no connection.")
 
         result = await EmailSyncService(session).sync_gmail_messages(
             user,
