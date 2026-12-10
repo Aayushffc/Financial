@@ -147,7 +147,8 @@ class Settings(BaseSettings):
         scheme = urlsplit(cleaned).scheme.lower()
         if scheme not in {"postgres", "postgresql", "postgresql+asyncpg"}:
             raise ValueError(
-                "DATABASE_URL must use a postgres://, postgresql://, or postgresql+asyncpg:// scheme"
+                "DATABASE_URL must use a postgres://, postgresql://, "
+                "or postgresql+asyncpg:// scheme"
             )
         return cleaned
 
@@ -198,7 +199,8 @@ class Settings(BaseSettings):
             self.SECRET_KEY in _WEAK_SECRET_KEYS or len(self.SECRET_KEY.strip()) < 16
         ):
             raise ValueError(
-                "SECRET_KEY must be at least 16 characters and not a default placeholder in production"
+                "SECRET_KEY must be at least 16 characters and not a default "
+                "placeholder in production"
             )
         return self
 
