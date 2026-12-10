@@ -4,9 +4,6 @@ envVarGroups:
       - key: APP_ENV
         value: production
 
-      - key: ALLOW_DEV_USER_FALLBACK
-        value: "false"
-
 services:
   # FastAPI application
   - type: web

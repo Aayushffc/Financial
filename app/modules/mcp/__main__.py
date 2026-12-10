@@ -17,8 +17,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--user-email",
-        default=None,
-        help="Optional user email scope (defaults to DEV_USER_EMAIL)",
+        required=True,
+        help="Email of the existing FinSight user to scope this MCP server to",
     )
     args = parser.parse_args()
     server = create_finsight_mcp_server(user_email=args.user_email)

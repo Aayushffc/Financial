@@ -242,8 +242,8 @@ async def test_full_gmail_oauth_lifecycle() -> None:
     now = datetime.now(UTC)
     test_user = User(
         id=uuid.uuid4(),
-        email="dev@finsight.local",
-        full_name="Dev User",
+        email="oauth-test@example.com",
+        full_name="OAuth Test User",
         default_currency="INR",
         timezone="Asia/Kolkata",
         is_active=True,

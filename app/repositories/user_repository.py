@@ -18,7 +18,7 @@ class UserRepository(BaseRepository[User]):
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_or_create_dev_user(
+    async def get_or_create_user(
         self,
         *,
         email: str,
@@ -26,7 +26,7 @@ class UserRepository(BaseRepository[User]):
         default_currency: str = "INR",
         timezone: str = "Asia/Kolkata",
     ) -> tuple[User, bool]:
-        """Return the development user, creating it if it does not yet exist."""
+        """Return a user by email, creating it if it does not yet exist."""
         normalized = email.strip().lower()
         existing = await self.get_by_email(normalized)
         if existing is not None:

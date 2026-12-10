@@ -194,6 +194,11 @@ class ConversationService:
             )
             await self.repo.add(conv)
 
+        # Conversations created from the UI start with a placeholder title. Replace it
+        # with a short version of the first prompt once the user actually starts chatting.
+        if conv.title == "Financial Assistant Chat" and not recent:
+            conv.title = _derive_title(payload.question)
+
         history_messages: list[dict[str, Any]] = [
             {
                 "role": msg.role.value,

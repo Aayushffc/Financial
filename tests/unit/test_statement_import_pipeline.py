@@ -33,6 +33,7 @@ from app.schemas.statement import (
 )
 from app.services.statement_import_service import StatementImportService
 from app.services.statement_parser_service import (
+    _parse_amount_and_balance_from_block,
     _parse_pdf_rows_deterministic,
     extract_metadata_from_text,
     parse_csv_statement,
@@ -235,6 +236,65 @@ def test_kotak_multiline_pdf_rows_and_icici_running_balance_inference() -> None:
     ]
     assert meta_i.opening_balance == Decimal("7912.29")
     assert meta_i.closing_balance == Decimal("35570.91")
+
+
+@pytest.mark.unit
+def test_icici_pdf_issuer_detection_ignores_kotak_in_upi_narration() -> None:
+    """Issuer cues still win when PDF extraction emits the statement header after its rows."""
+    icici_text = "\n".join(
+        [
+            "Statement of Transactions in Account no. 531701500331 in INR",
+            "S No. Transaction Date Transaction Remarks Withdrawal Deposit Balance",
+            "1 12.09.2026",
+            "Sumit Pott",
+            "UPI/Sumit Pott/XX9352@ibl/UPI/AU SMALL FINANCE",
+            "70.00 7842.29",
+            "2 12.09.2026",
+            "Chhotu Lal",
+            "UPI/Chhotu Lal/XXv7zb@pty/UPI/YES BANK",
+            "75.00 7767.29",
+            "3 27.09.2026",
+            "AAYUSH SON",
+            "UPI/AAYUSH SON/XX16-1@okhdfcb/UPI/Kotak Mahi",
+            "4000.00 11767.29",
+            "Your Base Branch: ICICI BANK LIMITED, KOTA, RJ",
+            "www.icici.bank.in",
+        ]
+    )
+    meta = extract_metadata_from_text(icici_text, file_name="OpTransactionHistory.pdf")
+    parsed_lines = _parse_pdf_rows_deterministic(
+        [icici_text],
+        [icici_text],
+        file_hash="i" * 64,
+        meta=meta,
+    )
+
+    assert meta.institution == "ICICI Bank"
+    assert meta.last_four_digits == "0331"
+    assert len(parsed_lines) == 3
+    assert [line.direction for line in parsed_lines] == [
+        TransactionDirection.DEBIT,
+        TransactionDirection.DEBIT,
+        TransactionDirection.CREDIT,
+    ]
+    assert meta.opening_balance == Decimal("7912.29")
+    assert meta.closing_balance == Decimal("11767.29")
+
+
+@pytest.mark.unit
+def test_pdf_amount_parser_uses_plain_text_when_layout_has_no_amounts() -> None:
+    """Wrapped PDF layout text must not hide amounts present in the plain extraction."""
+    amount, direction, balance, _, _ = _parse_amount_and_balance_from_block(
+        "UPI/Test merchant\n70.00 7842.29",
+        "UPI/Test merchant",
+        col_bounds=(None, None, None),
+        prev_balance=None,
+        statement_type=StatementType.BANK,
+    )
+
+    assert amount == Decimal("70.00")
+    assert direction == TransactionDirection.DEBIT
+    assert balance == Decimal("7842.29")
 
 
 # ---------------------------------------------------------------------------

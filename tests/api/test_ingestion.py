@@ -425,8 +425,8 @@ async def test_phase2_sync_job_checkpoint_retry_and_attachment_persistence() -> 
     now = datetime.now(UTC)
     user = User(
         id=uuid.uuid4(),
-        email="dev@finsight.local",
-        full_name="Dev User",
+        email="ingestion-test@example.com",
+        full_name="Ingestion Test User",
         default_currency="INR",
         timezone="Asia/Kolkata",
         is_active=True,

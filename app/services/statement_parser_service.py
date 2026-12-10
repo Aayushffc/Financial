@@ -82,6 +82,11 @@ _BRAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _IFSC_RE = re.compile(r"\bIFSC(?:\s+Code)?[:\s-]*([A-Z]{4}0[A-Z0-9]{6})\b", re.I)
+_ISSUER_CONTEXT_RE = re.compile(
+    r"\b(?:base\s+branch|www\.|statement\s+of\s+(?:transactions|account)|"
+    r"issued\s+by|bank\s+statement)\b",
+    re.I,
+)
 
 _ACCOUNT_NO_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -450,18 +455,35 @@ def extract_metadata_from_text(
 ) -> ParsedStatementMetadata:
     """Detect bank/card institution, account last-4, period, currency, and summary balances."""
     meta = ParsedStatementMetadata()
-    sample = f"{file_name}\n{text[:12000]}"
+    sample = text[:12000]
+    header_lines: list[str] = []
+    for line in sample.splitlines():
+        row_match = _ROW_START_RE.match(line)
+        if row_match and parse_statement_date(row_match.group(2)):
+            break
+        header_lines.append(line)
+    header = "\n".join(header_lines)
+    issuer_context = "\n".join(
+        line for line in text.splitlines() if _ISSUER_CONTEXT_RE.search(line)
+    )
 
-    # 1. Institution via IFSC prefix or brand keywords
-    ifsc_m = _IFSC_RE.search(sample)
-    if ifsc_m:
-        prefix = ifsc_m.group(1)[:4].upper()
-        meta.institution = _IFSC_INSTITUTION_MAP.get(prefix)
-    if not meta.institution:
-        for pat, name in _BRAND_PATTERNS:
-            if pat.search(sample):
-                meta.institution = name
-                break
+    # Identify the statement issuer from its header, not banks named in transaction narrations.
+    for source in (issuer_context, header, file_name):
+        if not source:
+            continue
+        ifsc_m = _IFSC_RE.search(source)
+        if ifsc_m:
+            meta.institution = _IFSC_INSTITUTION_MAP.get(ifsc_m.group(1)[:4].upper())
+        if meta.institution:
+            break
+        brand_matches = [
+            (match.start(), name)
+            for pattern, name in _BRAND_PATTERNS
+            if (match := pattern.search(source)) is not None
+        ]
+        if brand_matches:
+            meta.institution = min(brand_matches, key=lambda match: match[0])[1]
+            break
 
     # 2. Credit card vs Bank detection
     low_sample = sample.lower()
@@ -872,7 +894,11 @@ def _parse_amount_and_balance_from_block(
     """Extract amount, direction, balance, clean description, and amount right x-offset."""
     # Gather layout x-positions (end offset since monetary columns are right-aligned)
     token_positions: list[tuple[Decimal, str | None, int | None]] = []
-    search_source = layout_block or block_text
+    search_source = (
+        layout_block
+        if layout_block and _AMOUNT_TOKEN_RE.search(layout_block)
+        else block_text
+    )
     for line in search_source.splitlines():
         for m in _AMOUNT_TOKEN_RE.finditer(line):
             val, marker = parse_statement_decimal(m.group(0), allow_negative=True)

@@ -24,6 +24,7 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, enum_values
 
 if TYPE_CHECKING:
     from app.models.credit_card import CreditCard
+    from app.models.statement import Statement
     from app.models.transaction import Transaction
     from app.models.user import User
 
@@ -98,4 +99,8 @@ class FinancialAccount(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     transactions: Mapped[list["Transaction"]] = relationship(
         back_populates="account",
         overlaps="user",
+    )
+    statements: Mapped[list["Statement"]] = relationship(
+        back_populates="account",
+        overlaps="user,sources",
     )

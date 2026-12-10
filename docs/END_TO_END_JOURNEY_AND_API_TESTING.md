@@ -148,7 +148,22 @@ flowchart LR
     MATCH --> REC["7. Detect Recurring Spends & Forecast Cashflow"]
 ```
 
+### Statement Preview, Approval, and Import
+
+- `POST /statements/import/preview` parses the file, suggests an account, checks balances,
+  and returns transaction rows for review. It does **not** write account, statement, or
+  transaction records.
+- **Approve** is the user's confirmation of the reviewed account and rows; it is not a
+  separate persistence operation. `POST /statements/import/commit` performs the actual
+  import, linking the statement to its account and each imported transaction to both its
+  account and statement provenance.
+- **Import in worker** means the same parsing or commit work is queued for the background
+  worker instead of being completed during the HTTP request. Preview jobs only prepare a
+  review; commit jobs perform the write. The API returns a job ID (`202 Accepted`), which
+  the client polls at `GET /statements/import/jobs/{job_id}`.
+
 ### API Actions to Run
+
 1. **Provision a Bank Account & Credit Card**:
    ```powershell
    $bank = Invoke-RestMethod -Method Post "$BASE/accounts" -ContentType "application/json" -Body (@{
@@ -406,14 +421,12 @@ flowchart TD
 3. **Check `GET /api/v1/assistant/metrics`**: `prompt_injections_blocked` increments cleanly.
 
 ### Cross-User Tenant Isolation Check
-Currently [dependencies.py](file:///d:/FDE_Training/Financial/app/api/dependencies.py) resolves `current_user` from `settings.DEV_USER_EMAIL` until full login/JWT auth is added. You can test separate user boundaries right now in **three ways**:
-1. **Via Separate `DEV_USER_EMAIL` Session**: Stop `uv run dev`, launch with `$env:DEV_USER_EMAIL="user-b@finsight.local"; uv run dev`, then query:
+Protected API routes require a valid JWT from `/api/v1/auth/register`, `/api/v1/auth/login`, or Google Sign-In. To verify tenant boundaries, authenticate as two separate registered users and repeat the requests with each user's Bearer token:
    - `GET /api/v1/accounts` -> empty (`total: 0`)
    - `GET /api/v1/transactions` -> empty (`total: 0`)
    - `GET /api/v1/assistant/conversations/$CONV_ID` -> `404 Not Found`
    - `POST /api/v1/documents/search` -> `total_hits: 0`
-2. **Via MCP Server Scoping**: Run `.\.venv\Scripts\python.exe -m app.modules.mcp --user-email user-b@finsight.local` and verify User B only sees User B's ledger.
-3. **Via Automated Neon PostgreSQL Isolation Suite**:
+Run MCP with `.\.venv\Scripts\python.exe -m app.modules.mcp --user-email user-b@example.com` to scope it to an existing user. The automated Neon PostgreSQL isolation suite can also be run with:
    ```powershell
    .\.venv\Scripts\pytest.exe tests/integration/test_repositories.py -v
    ```

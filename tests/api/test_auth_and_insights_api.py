@@ -3,16 +3,19 @@
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
 
 from app.api.dependencies import get_current_user, get_jwt_user
 from app.api.v1.endpoints.auth import get_auth_service
 from app.api.v1.endpoints.insights import get_insights_service
 from app.api.v1.endpoints.integrations import get_integration_service
+from app.core.exceptions import UnauthorizedError
 from app.core.security import (
     create_access_token,
     hash_password,
@@ -69,7 +72,7 @@ class _FakeUserRepo:
         self.by_email[user.email] = user
         return user
 
-    async def get_or_create_dev_user(
+    async def get_or_create_user(
         self,
         *,
         email: str,
@@ -92,6 +95,14 @@ class _FakeUserRepo:
 
     async def flush(self) -> None:
         return None
+
+
+@pytest.mark.asyncio
+async def test_current_user_requires_authentication() -> None:
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+
+    with pytest.raises(UnauthorizedError, match="Authentication credentials"):
+        await get_current_user(request, cast(AsyncSession, _FakeSession()))
 
 
 def test_password_scrypt_and_jwt_token_roundtrip() -> None:

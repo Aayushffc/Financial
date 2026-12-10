@@ -132,7 +132,7 @@ async def test_connection_and_encrypted_credential_lifecycle(db_session: AsyncSe
     conn_repo = FinancialConnectionRepository(db_session)
     cred_repo = OAuthCredentialRepository(db_session)
 
-    user, created = await user_repo.get_or_create_dev_user(
+    user, created = await user_repo.get_or_create_user(
         email="integration-test@finsight.local",
         full_name="Integration User",
     )
@@ -192,11 +192,11 @@ async def test_phase2_ingestion_persistence_and_tenant_isolation(
     record_repo = RawFinancialRecordRepository(db_session)
     attachment_repo = EmailAttachmentRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email="phase2-a@finsight.local",
         full_name="Phase2 User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email="phase2-b@finsight.local",
         full_name="Phase2 User B",
     )
@@ -308,11 +308,11 @@ async def test_phase3_core_ledger_persistence_and_constraints(
     source_repo = TransactionSourceRepository(db_session)
     raw_repo = RawFinancialRecordRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"ledger-a-{uuid.uuid4()}@example.com",
         full_name="Ledger User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"ledger-b-{uuid.uuid4()}@example.com",
         full_name="Ledger User B",
     )
@@ -478,11 +478,11 @@ async def test_phase3_batch2_statements_transfers_and_matches(
     match_repo = TransactionMatchRepository(db_session)
     _ = (stmt_repo, transfer_repo, match_repo)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"batch2-a-{uuid.uuid4()}@example.com",
         full_name="Batch2 User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"batch2-b-{uuid.uuid4()}@example.com",
         full_name="Batch2 User B",
     )
@@ -650,11 +650,11 @@ async def test_phase4_batch2_merchants_aliases_and_isolation(
     merchant_repo = MerchantRepository(db_session)
     alias_repo = MerchantAliasRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"merchant-a-{uuid.uuid4()}@example.com",
         full_name="Merchant User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"merchant-b-{uuid.uuid4()}@example.com",
         full_name="Merchant User B",
     )
@@ -740,7 +740,7 @@ async def test_phase4_batch4_advanced_reconciliation(
     tx_repo = TransactionRepository(db_session)
     source_repo = TransactionSourceRepository(db_session)
 
-    user, _ = await user_repo.get_or_create_dev_user(
+    user, _ = await user_repo.get_or_create_user(
         email=f"batch4-{uuid.uuid4()}@example.com",
         full_name="Batch4 User",
     )
@@ -888,11 +888,11 @@ async def test_phase4_batch5_recurring_detection_and_persistence(
     tx_repo = TransactionRepository(db_session)
     sched_repo = ScheduledSpendRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"rec-a-{uuid.uuid4()}@example.com",
         full_name="Recurring User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"rec-b-{uuid.uuid4()}@example.com",
         full_name="Recurring User B",
     )
@@ -1025,11 +1025,11 @@ async def test_phase5_batch1_2_documents_pgvector_and_fts(
     chunk_repo = DocumentChunkRepository(db_session)
     _ = doc_repo
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"rag-a-{uuid.uuid4()}@example.com",
         full_name="RAG User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"rag-b-{uuid.uuid4()}@example.com",
         full_name="RAG User B",
     )
@@ -1160,11 +1160,11 @@ async def test_phase5_batch4_ai_tools_sql_ledger_and_tenant_isolation(
     acct_repo = FinancialAccountRepository(db_session)
     tx_repo = TransactionRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"aitools-a-{uuid.uuid4()}@example.com",
         full_name="AI Tools User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"aitools-b-{uuid.uuid4()}@example.com",
         full_name="AI Tools User B",
     )
@@ -1332,7 +1332,7 @@ async def test_phase5_batch5_langgraph_agent_with_neon_sql_and_rag(
     acct_repo = FinancialAccountRepository(db_session)
     tx_repo = TransactionRepository(db_session)
 
-    user, _ = await user_repo.get_or_create_dev_user(
+    user, _ = await user_repo.get_or_create_user(
         email=f"lg-int-{uuid.uuid4()}@example.com",
         full_name="LangGraph Integration User",
     )
@@ -1463,11 +1463,11 @@ async def test_phase5_batch6_7_conversations_pg_and_mcp_server(
     acct_repo = FinancialAccountRepository(db_session)
     tx_repo = TransactionRepository(db_session)
 
-    user_a, _ = await user_repo.get_or_create_dev_user(
+    user_a, _ = await user_repo.get_or_create_user(
         email=f"conv-a-{uuid.uuid4()}@example.com",
         full_name="Conv User A",
     )
-    user_b, _ = await user_repo.get_or_create_dev_user(
+    user_b, _ = await user_repo.get_or_create_user(
         email=f"conv-b-{uuid.uuid4()}@example.com",
         full_name="Conv User B",
     )
@@ -1614,7 +1614,7 @@ async def test_phase5_batch8_9_evaluation_and_guardrails_on_neon(
     ai_rate_limiter.reset()
     ai_metrics.reset()
     user_repo = UserRepository(db_session)
-    user, _ = await user_repo.get_or_create_dev_user(
+    user, _ = await user_repo.get_or_create_user(
         email=f"eval-neon-{uuid.uuid4()}@example.com",
         full_name="Eval Neon User",
     )
@@ -1674,7 +1674,7 @@ async def test_phase6_insights_dashboard_sql_series_on_neon(
     acct_repo = FinancialAccountRepository(db_session)
     tx_repo = TransactionRepository(db_session)
 
-    user, _ = await user_repo.get_or_create_dev_user(
+    user, _ = await user_repo.get_or_create_user(
         email=f"dash-neon-{uuid.uuid4()}@example.com",
         full_name="Dash Neon",
     )

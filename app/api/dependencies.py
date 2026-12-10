@@ -6,7 +6,6 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
 from app.core.security import verify_access_token
 from app.db.session import get_db_session
@@ -46,7 +45,7 @@ async def _resolve_user_from_token(session: AsyncSession, token: str) -> User:
 
 
 async def get_jwt_user(request: Request, session: DbSession) -> User:
-    """Require a valid JWT access token (never falls back to dev user)."""
+    """Require a valid JWT access token."""
     token = _extract_token(request)
     if token is None:
         raise UnauthorizedError("Authentication token is required.")
@@ -54,29 +53,11 @@ async def get_jwt_user(request: Request, session: DbSession) -> User:
 
 
 async def get_current_user(request: Request, session: DbSession) -> User:
-    """Resolve the active FinSight user from JWT Bearer token, or dev user when unauthenticated."""
+    """Resolve the active FinSight user from a JWT Bearer token."""
     token = _extract_token(request)
-    if token is not None:
-        return await _resolve_user_from_token(session, token)
-
-    if not settings.ALLOW_DEV_USER_FALLBACK:
+    if token is None:
         raise UnauthorizedError("Authentication credentials were not provided.")
-
-    repo = UserRepository(session)
-    user, created = await repo.get_or_create_dev_user(
-        email=settings.DEV_USER_EMAIL,
-        full_name=settings.DEV_USER_NAME,
-        default_currency=settings.DEFAULT_CURRENCY,
-        timezone=settings.DEFAULT_TIMEZONE,
-    )
-    if created:
-        await session.commit()
-        await session.refresh(user)
-
-    if not user.is_active:
-        raise UnauthorizedError("User account is inactive.")
-
-    return user
+    return await _resolve_user_from_token(session, token)
 
 
 JwtUser = Annotated[User, Depends(get_jwt_user)]

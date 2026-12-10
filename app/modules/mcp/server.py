@@ -9,7 +9,6 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
 from app.db.session import async_session_factory
 from app.models.user import User
@@ -29,33 +28,21 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
 async def _resolve_mcp_user(
     session: AsyncSession,
     *,
-    user_email: str | None,
+    user_email: str,
 ) -> User:
     """Resolve and validate the active FinSight tenant for an MCP session."""
     repo = UserRepository(session)
-    if user_email is not None:
-        user = await repo.get_by_email(user_email.strip().lower())
-        if user is None or not user.is_active:
-            raise UnauthorizedError("Configured MCP user does not exist or is inactive.")
-        return user
-
-    user, created = await repo.get_or_create_dev_user(
-        email=settings.DEV_USER_EMAIL,
-        full_name=settings.DEV_USER_NAME,
-        default_currency=settings.DEFAULT_CURRENCY,
-        timezone=settings.DEFAULT_TIMEZONE,
-    )
-    if created:
-        await session.commit()
-        await session.refresh(user)
-    if not user.is_active:
-        raise UnauthorizedError("Configured default user account is inactive.")
+    if not user_email.strip():
+        raise UnauthorizedError("An explicit MCP user email scope is required.")
+    user = await repo.get_by_email(user_email.strip().lower())
+    if user is None or not user.is_active:
+        raise UnauthorizedError("Configured MCP user does not exist or is inactive.")
     return user
 
 
 def create_finsight_mcp_server(
     *,
-    user_email: str | None = None,
+    user_email: str,
     session_factory: SessionContextFactory | None = None,
     registry: FinancialToolRegistry | None = None,
 ) -> MCPServer:

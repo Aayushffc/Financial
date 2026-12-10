@@ -244,7 +244,7 @@ class IntegrationService:
             tokens = await self.oauth_client.exchange_code(code)
             profile = await self.gmail_client.get_profile(tokens.access_token)
             display_name = profile.email_address.split("@", 1)[0].replace(".", " ").title()
-            user, _ = await self.user_repo.get_or_create_dev_user(
+            user, _ = await self.user_repo.get_or_create_user(
                 email=profile.email_address,
                 full_name=display_name,
                 default_currency=settings.DEFAULT_CURRENCY,

@@ -132,8 +132,13 @@ class Statement(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     user: Mapped["User"] = relationship(overlaps="account,ingestion_job,sources")
-    account: Mapped["FinancialAccount"] = relationship(overlaps="user,ingestion_job,sources")
-    ingestion_job: Mapped["IngestionJob | None"] = relationship(overlaps="user,account,sources")
+    account: Mapped["FinancialAccount"] = relationship(
+        back_populates="statements",
+        overlaps="user,ingestion_job,sources",
+    )
+    ingestion_job: Mapped["IngestionJob | None"] = relationship(
+        overlaps="user,account,sources,statements"
+    )
     sources: Mapped[list["TransactionSource"]] = relationship(
         back_populates="statement",
         overlaps="user,account,ingestion_job,sources",

@@ -153,7 +153,9 @@ async def import_statement_from_email_attachment(
 @router.post(
     "/import/preview",
     response_model=StatementImportPreviewResponse,
-    summary="Parse CSV/PDF statement, auto-detect account, validate math & preview ledger import",
+    summary=(
+        "Preview without writing; review the account match, transactions, and balance checks"
+    ),
 )
 async def preview_statement_import(
     payload: StatementImportPreviewRequest,
@@ -189,7 +191,7 @@ async def preview_gmail_attachment_import(
     "/import/commit",
     response_model=StatementImportCommitResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Commit approved statement import: upsert account, reconcile email matches & post rows",
+    summary="Commit the reviewed statement import to accounts, statements, and transactions",
 )
 async def commit_statement_import(
     payload: StatementImportCommitRequest,
@@ -204,7 +206,7 @@ async def commit_statement_import(
     "/import/preview-job",
     response_model=StatementImportJobQueuedResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Queue statement parsing & validation on the background worker",
+    summary="Queue statement preview parsing and validation on the background worker",
 )
 async def queue_statement_preview_job(
     payload: StatementImportPreviewRequest,
@@ -235,7 +237,7 @@ async def queue_attachment_preview_job(
     "/import/commit-job",
     response_model=StatementImportJobQueuedResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Queue approved statement ledger import & RAG indexing on the background worker",
+    summary="Queue the reviewed statement import and RAG indexing on the background worker",
 )
 async def queue_statement_commit_job(
     payload: StatementImportCommitRequest,

@@ -2,6 +2,7 @@
 
 import re
 from functools import lru_cache
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
@@ -16,6 +17,7 @@ _IANA_TZ_RE = re.compile(
     r"Europe|Indian|Pacific|Etc)/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)?)$"
 )
 _WEAK_SECRET_KEYS = frozenset({"change-me-in-production", "dev-secret-key-change-me"})
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 
 def normalize_asyncpg_url(url: str) -> str:
@@ -58,7 +60,7 @@ class Settings(BaseSettings):
     """Typed application settings sourced from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_ENV_FILE,
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -81,11 +83,6 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-me-in-production"
     TOKEN_ENCRYPTION_KEY: str | None = None
     JWT_EXPIRE_MINUTES: int = Field(default=10080, ge=1)
-    ALLOW_DEV_USER_FALLBACK: bool = True
-
-    # Development / MCP fallback user
-    DEV_USER_EMAIL: str = "dev@finsight.local"
-    DEV_USER_NAME: str = "Dev User"
 
     # Database
     DATABASE_URL: str
