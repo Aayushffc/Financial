@@ -91,10 +91,11 @@ The backend includes a `Dockerfile` and `render.yaml` Blueprint for two Render W
 To deploy:
 
 1. Connect the backend repository to Render and deploy using the Blueprint in `render.yaml`.
-   Both services use the same Docker image and shared environment variable group.
-2. Set `DATABASE_URL` to your Neon PostgreSQL connection string. Use Neon's pooled connection
-   string for these long-running services and include `sslmode=require`; the application
-   normalizes Neon/libpq URL parameters for `asyncpg`.
+   Both services use the same Docker image and shared environment variable group. Render
+   generates a `SECRET_KEY` for each service; the API's key is used for signing its tokens.
+2. Set `DATABASE_URL` to your Neon PostgreSQL connection string when prompted for each
+   service. Use Neon's pooled connection string for these long-running services and include
+   `sslmode=require`; the application normalizes Neon/libpq URL parameters for `asyncpg`.
 3. Set `CORS_ORIGINS` as a JSON array containing the deployed frontend origin, for example
    `["https://your-frontend.onrender.com"]`.
 4. Configure any needed API credentials in the shared environment group or on both services.
@@ -110,6 +111,12 @@ To deploy:
 Use an always-on Render instance for the worker so it can continuously poll for jobs. The
 worker health endpoint reports process liveness; it does not replace checking the database.
 The API also exposes `/api/v1/health/db` for database connectivity checks.
+
+If a service still fails the production `SECRET_KEY` validation after a Blueprint sync,
+check its Environment settings for an existing service-level `SECRET_KEY`. Render preserves
+existing values during Blueprint sync, so remove an old weak value or replace it with a
+random value of at least 16 characters, then redeploy. The service-level value takes
+precedence over any environment group value.
 
 ## Quality Checks
 

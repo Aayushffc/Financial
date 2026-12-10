@@ -7,9 +7,6 @@ envVarGroups:
       - key: ALLOW_DEV_USER_FALLBACK
         value: "false"
 
-      - key: SECRET_KEY
-        generateValue: true
-
 services:
   # FastAPI application
   - type: web
@@ -20,6 +17,9 @@ services:
     healthCheckPath: /api/v1/health
     envVars:
       - fromGroup: financial-tracker-backend
+
+      - key: SECRET_KEY
+        generateValue: true
 
       - key: DATABASE_URL
         sync: false
@@ -37,6 +37,9 @@ services:
     healthCheckPath: /health
     envVars:
       - fromGroup: financial-tracker-backend
+
+      - key: SECRET_KEY
+        generateValue: true
 
       - key: DATABASE_URL
         sync: false
