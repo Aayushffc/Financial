@@ -260,7 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser.add_argument(
         "--health-port",
         type=int,
-        default=settings.PORT,
+        default=None,
         help="Port for the optional worker health server.",
     )
     worker_parser.set_defaults(handler=_handle_worker)

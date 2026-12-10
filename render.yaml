@@ -3,16 +3,15 @@ envVarGroups:
     envVars:
       - key: APP_ENV
         value: production
+
       - key: ALLOW_DEV_USER_FALLBACK
         value: "false"
-      - key: DATABASE_URL
-        sync: false
+
       - key: SECRET_KEY
         generateValue: true
-      - key: CORS_ORIGINS
-        sync: false
 
 services:
+  # FastAPI application
   - type: web
     name: financial-tracker-api
     runtime: docker
@@ -22,6 +21,13 @@ services:
     envVars:
       - fromGroup: financial-tracker-backend
 
+      - key: DATABASE_URL
+        sync: false
+
+      - key: CORS_ORIGINS
+        sync: false
+
+  # Background worker
   - type: web
     name: financial-tracker-worker
     runtime: docker
@@ -31,3 +37,6 @@ services:
     healthCheckPath: /health
     envVars:
       - fromGroup: financial-tracker-backend
+
+      - key: DATABASE_URL
+        sync: false

@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import os
 
+from app.core.config import settings
 from app.db.session import dispose_engine
 from app.services.ingestion.gmail_sync_worker import run_worker
 
@@ -53,9 +55,12 @@ async def run_worker_service(
     *,
     poll_interval: float = 2.0,
     host: str = "0.0.0.0",
-    port: int = 8000,
+    port: int | None = None,
 ) -> None:
     """Run the worker loop with an HTTP endpoint for Render health checks."""
+    if port is None:
+        port = int(os.environ.get("PORT", settings.PORT))
+
     server = await asyncio.start_server(_handle_health_request, host, port)
     logger.info("Worker health server listening on %s:%d", host, port)
     worker_task = asyncio.create_task(run_worker(poll_interval=poll_interval))
