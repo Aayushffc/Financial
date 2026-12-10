@@ -96,8 +96,11 @@ To deploy:
 2. Set `DATABASE_URL` to your Neon PostgreSQL connection string when prompted for each
    service. Use Neon's pooled connection string for these long-running services and include
    `sslmode=require`; the application normalizes Neon/libpq URL parameters for `asyncpg`.
-3. Set `CORS_ORIGINS` as a JSON array containing the deployed frontend origin, for example
-   `["https://your-frontend.onrender.com"]`.
+3. The Blueprint sets `CORS_ORIGINS` to
+   `["https://finance-fe-seven.vercel.app"]` and `FRONTEND_URL` to
+   `https://finance-fe-seven.vercel.app`. These are the frontend origin, not the API or
+   worker URL. If the frontend domain changes, update both values in Render's API service
+   Environment settings and in this Blueprint.
 4. Configure any needed API credentials in the shared environment group or on both services.
    `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` must be set together. Set
    `GMAIL_REDIRECT_URI` to the API service's public URL plus
