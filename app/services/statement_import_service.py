@@ -370,6 +370,7 @@ class StatementImportService:
         matched_gmail_count = 0
         new_count = 0
         truncated_description_rows: list[int] = []
+        unreliable_merchant_rows: set[int] = set()
 
         for line in parsed.lines:
             # PDF text extraction can merge a page region into one very long narration.
@@ -403,6 +404,8 @@ class StatementImportService:
             )
             merchant_candidate = (norm_res.cleaned_merchant_name or line.merchant_hint or "").strip()
             cleaned_merchant = merchant_candidate if len(merchant_candidate) <= 160 else None
+            if merchant_candidate and cleaned_merchant is None:
+                unreliable_merchant_rows.add(line.row_index)
             cleaned_desc = norm_res.normalized_description or line.description
 
             # Determine kind cleanly (self-transfer / card bill / refund / income / expense)
@@ -461,6 +464,14 @@ class StatementImportService:
                     "Investments" if assigned_category == "Shopping" else assigned_category
                 )
 
+            # A fallback inferred from a description can accidentally include the
+            # whole page (address, footer, or adjacent columns). Never present that
+            # as a merchant or persist it as a canonical identity.
+            resolved_preview_merchant = cat_res.canonical_merchant_name
+            if resolved_preview_merchant and len(resolved_preview_merchant) > 160:
+                resolved_preview_merchant = None
+                unreliable_merchant_rows.add(line.row_index)
+
             # Deduplication & Email cross-match detection
             existing_src = await self.source_repo.get_by_user_source_ref(
                 user.id,
@@ -503,7 +514,7 @@ class StatementImportService:
                     occurred_at=line.occurred_at,
                     description=line.description,
                     cleaned_description=cleaned_desc,
-                    merchant_name=cat_res.canonical_merchant_name or cleaned_merchant,
+                    merchant_name=resolved_preview_merchant or cleaned_merchant,
                     amount=line.amount,
                     currency=detected_acc.currency,
                     direction=line.direction,
@@ -530,6 +541,14 @@ class StatementImportService:
             warnings.append(
                 "Long extracted descriptions were shortened for transaction analysis on row(s) "
                 f"{row_list}{suffix}; the full text remains visible in the import preview."
+            )
+        if unreliable_merchant_rows:
+            row_list = ", ".join(str(row) for row in sorted(unreliable_merchant_rows)[:10])
+            more_rows = len(unreliable_merchant_rows) - 10
+            suffix = f" (+{more_rows} more)" if more_rows > 0 else ""
+            warnings.append(
+                "Some extracted merchant names included unrelated statement text, so they were "
+                f"left blank on row(s) {row_list}{suffix}. Review those rows before importing."
             )
         val_status, comp_close, disc, run_mismatches = _validate_statement_math(
             meta=parsed.metadata,
@@ -723,18 +742,26 @@ class StatementImportService:
                 continue
 
             # Resolve canonical merchant cleanly with per-commit memoization
-            canonical_merchant = line.merchant_name
+            canonical_merchant = (line.merchant_name or "").strip() or None
             resolved_merchant_id: uuid.UUID | None = None
-            cache_key = (line.merchant_name or line.description or "").strip().lower()
+            cache_key = ""
+            merchant_hint = (line.merchant_name or "").strip()
+            if len(merchant_hint) > 160:
+                merchant_hint = ""
+                canonical_merchant = None
+            else:
+                cache_key = merchant_hint.lower()
             if cache_key and cache_key in merchant_cache:
                 resolved_merchant_id, cached_name = merchant_cache[cache_key]
                 if cached_name:
                     canonical_merchant = cached_name
-            elif line.merchant_name or line.description:
+            # Only resolve explicit merchant candidates. A description-only
+            # fallback can turn a merged PDF page block into a bogus merchant.
+            elif merchant_hint:
                 m_res = await self.merchant_service.resolve_merchant(
                     user,
                     MerchantResolveRequest(
-                        raw_merchant_name=line.merchant_name,
+                        raw_merchant_name=merchant_hint,
                         # Merchant resolution only needs a short text hint; real-world
                         # statement narrations can contain long reference blocks.
                         description=(line.description or "")[:2000] or None,

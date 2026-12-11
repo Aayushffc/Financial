@@ -932,10 +932,23 @@ def _parse_amount_and_balance_from_block(
         return None, None, None, block_text, None
 
     # Cut trailing amount + optional balance from lines that hold amounts
+    block_lines = block_text.splitlines()
+    amount_line_indexes = [
+        idx for idx, line in enumerate(block_lines) if _AMOUNT_TOKEN_RE.search(line)
+    ]
+    # PDF text objects are sometimes emitted in visual-column order rather than
+    # reading order. In that case a page header or cardholder address can follow
+    # the final transaction amount in extracted text and get appended to that row.
+    # A transaction narration may wrap before the amount, but text after the final
+    # amount line belongs to the next page region, not this transaction.
+    last_amount_line = max(amount_line_indexes) if amount_line_indexes else len(block_lines) - 1
+
     trimmed_lines: list[str] = []
     amt_str = f"{txn_amount:,.2f}"
     bal_str = f"{row_balance:,.2f}" if row_balance is not None else None
-    for ln in block_text.splitlines():
+    for idx, ln in enumerate(block_lines):
+        if idx > last_amount_line:
+            break
         s = re.sub(
             r"\s+(?:-?\d{1,3}(?:,\d{2,3})*\.\d{2}|-?\d+\.\d{2})(?:\s*(?:Cr|Dr))?"
             r"(?:\s+(?:-?\d{1,3}(?:,\d{2,3})*\.\d{2}|-?\d+\.\d{2})(?:\s*(?:Cr|Dr))?)?\s*$",
