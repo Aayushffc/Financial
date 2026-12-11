@@ -389,7 +389,7 @@ class TransactionCategorizationService:
                 user,
                 MerchantResolveRequest(
                     raw_merchant_name=payload.merchant_name,
-                    description=payload.description,
+                    description=(payload.description or "")[:2000] or None,
                     auto_create=False,
                     increment_usage=False,
                 ),
@@ -541,7 +541,7 @@ class TransactionCategorizationService:
                 user,
                 MerchantResolveRequest(
                     raw_merchant_name=tx.merchant_name,
-                    description=tx.description,
+                    description=(tx.description or "")[:2000] or None,
                     source_type="categorization",
                     auto_create=True,
                     increment_usage=False,

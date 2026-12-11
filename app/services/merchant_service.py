@@ -832,7 +832,7 @@ class MerchantService:
             user,
             MerchantResolveRequest(
                 raw_merchant_name=tx.merchant_name,
-                description=tx.description,
+                description=(tx.description or "")[:2000] or None,
                 source_type="transaction",
                 auto_create=True,
                 increment_usage=True,

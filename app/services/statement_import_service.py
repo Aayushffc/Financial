@@ -735,7 +735,9 @@ class StatementImportService:
                     user,
                     MerchantResolveRequest(
                         raw_merchant_name=line.merchant_name,
-                        description=line.description,
+                        # Merchant resolution only needs a short text hint; real-world
+                        # statement narrations can contain long reference blocks.
+                        description=(line.description or "")[:2000] or None,
                         source_type=src_type.value,
                         auto_create=True,
                         increment_usage=True,

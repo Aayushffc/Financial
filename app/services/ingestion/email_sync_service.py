@@ -824,10 +824,17 @@ class EmailSyncService:
             raise NotFoundError("Ingestion job not found.")
         if job.status not in {IngestionJobStatus.FAILED, IngestionJobStatus.PARTIAL_SUCCESS}:
             raise BadRequestError("Only failed or partial_success jobs can be retried.")
-        if job.retry_count >= job.max_retries:
-            raise BadRequestError("Maximum retry limit reached for this ingestion job.")
         if job.connection_id is None:
             raise BadRequestError("Ingestion job has no associated connection to resume.")
+
+        # max_retries limits automatic retries for one attempt sequence. An
+        # explicit user retry starts a fresh sequence after the underlying issue
+        # has been addressed, including when automatic retries were exhausted.
+        job.retry_count = 0
+        job.next_retry_at = None
+        job.error_code = None
+        job.error_message = None
+        job.error_details = None
 
         if job.page_token_checkpoint is not None or job.status == IngestionJobStatus.FAILED:
             return await self.sync_gmail_messages(
