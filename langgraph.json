@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "financial_assistant": "./app/modules/agent/dev_graph.py:graph"
+  },
+  "env": ".env"
+}

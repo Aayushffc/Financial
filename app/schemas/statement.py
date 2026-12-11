@@ -377,6 +377,7 @@ class StatementImportCommitResponse(BaseModel):
     created_transactions: int
     matched_email_transactions: int
     skipped_already_imported: int
+    removed_assistant_transactions: int = 0
     rag_document_id: uuid.UUID | None = None
     embedded_chunks: int = 0
 

@@ -8,10 +8,11 @@ from typing import Any
 import httpx
 import pytest
 
-from app.core.exceptions import ExternalServiceError
+from app.core.exceptions import ExternalServiceError, UnauthorizedError
 from app.infra.llm.client import GroqLLMClient, LLMToolCompletion
 from app.models.financial_document import DocumentSourceOrigin, FinancialDocumentType
 from app.models.user import User
+from app.modules.agent.dev_graph import graph as studio_graph
 from app.modules.agent.schemas import AgentQuestionRequest
 from app.modules.agent.service import FinancialAgentService
 from app.modules.ai_tools.registry import FinancialToolRegistry
@@ -21,6 +22,19 @@ from app.modules.ai_tools.schemas import ToolInvocationResult
 class _DummySession:
     async def commit(self) -> None:
         return None
+
+
+def test_studio_graph_exposes_agent_workflow_nodes() -> None:
+    node_names = set(studio_graph.get_graph().nodes)
+    assert {"initialize", "planner", "execute_tools", "finalize"} <= node_names
+    assert set(studio_graph.get_input_jsonschema()["properties"]) == {"question", "max_steps"}
+    assert set(studio_graph.get_context_jsonschema()["properties"]) == {"user_email"}
+
+
+@pytest.mark.asyncio
+async def test_studio_graph_requires_user_email_before_database_access() -> None:
+    with pytest.raises(UnauthorizedError, match="context.user_email"):
+        await studio_graph.ainvoke({"question": "What is my account balance?"})
 
 
 @pytest.mark.asyncio

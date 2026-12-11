@@ -368,7 +368,7 @@ class InsightsService:
                     severity="info",
                     title="Connect Gmail to automate ingestion",
                     detail=(
-                        "Connect a Gmail account in Connections & Sync to automatically import "
+                        "Connect a Gmail account in Connections to automatically import "
                         "transaction alerts and statements."
                     ),
                     source="Integration status",

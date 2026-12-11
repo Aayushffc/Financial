@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
+from dotenv import load_dotenv
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,6 +19,8 @@ _IANA_TZ_RE = re.compile(
 )
 _WEAK_SECRET_KEYS = frozenset({"change-me-in-production", "dev-secret-key-change-me"})
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+load_dotenv(_ENV_FILE, override=False)
 
 
 def normalize_asyncpg_url(url: str) -> str:

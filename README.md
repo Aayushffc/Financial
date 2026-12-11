@@ -46,7 +46,7 @@ A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & 
 1. **Install dependencies**
 
    ```bash
-   uv sync --extra dev
+   uv sync
    ```
 
 2. **Configure environment variables**
@@ -79,6 +79,34 @@ A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & 
    `GET /api/v1/ingestion/jobs/{job_id}` for status and message counts. The backfill uses
    the configured Gmail search query and continues through all matching pages; the existing
    `POST /api/v1/ingestion/gmail/sync` endpoint remains synchronous and capped at 500 messages.
+
+## LangGraph Studio (local development)
+
+The project includes a LangGraph CLI graph for local assistant development. `uv sync` installs
+the default development dependency group, including the CLI. Configure `.env`, activate the
+project environment, then run:
+
+```bash
+uv sync
+langgraph dev
+```
+
+For each graph run, provide `context.user_email` with the email of an existing, active
+FinSight user. This scopes the database tools to that user's financial data; it is not a
+permanent environment setting. The graph connects to the configured PostgreSQL database and
+requires the same AI credentials as the API, such as `GROQ_API_KEY` and, for document RAG,
+`GEMINI_API_KEY`.
+
+Studio's canvas exposes the assistant workflow as `initialize`, `planner`, `execute_tools`,
+and `finalize` nodes. Tool calls are grouped in `execute_tools`. Requests sent to the FastAPI
+chat endpoint do not appear as runs in the local LangGraph Dev server: the API invokes the
+same workflow directly. The API's LangGraph runs are sent to LangSmith when tracing is enabled
+and the credentials are valid. Local `.env` values are loaded into the process environment
+without overriding values already set by the shell.
+
+LangSmith tracing is enabled by the `LANGCHAIN_*` settings in `.env`. Traces may contain
+questions and financial context sent through the assistant; only enable remote tracing if
+that data handling is acceptable for your account.
 
 ## Render Deployment
 

@@ -19,6 +19,7 @@ from app.core.exceptions import ExternalServiceError
 from app.infra.llm.client import GroqLLMClient
 from app.models.user import User
 from app.modules.agent.graph import (
+    _curated_tool_call,
     build_financial_agent_graph,
     create_initial_agent_state,
     state_to_agent_response,
@@ -51,10 +52,12 @@ class FinancialAgentService:
         history_messages: Sequence[dict[str, Any]] | None = None,
         context_summary: dict[str, Any] | None = None,
         now: datetime | None = None,
+        enforce_rate_limit: bool = True,
     ) -> AgentAnswerResponse:
         """Run the LangGraph assistant workflow strictly scoped to ``user``."""
         started = time.perf_counter()
-        ai_rate_limiter.check_and_consume(user_id=user.id, scope="assistant")
+        if enforce_rate_limit:
+            ai_rate_limiter.check_and_consume(user_id=user.id, scope="assistant")
         assert_safe_ai_input(payload.question, context="assistant_question")
 
         prior = list(history_messages) if history_messages else []
@@ -84,7 +87,7 @@ class FinancialAgentService:
             )
             return response
 
-        if not self.llm_client.is_configured:
+        if not self.llm_client.is_configured and _curated_tool_call(payload.question) is None:
             ai_metrics.record_error_or_timeout()
             raise ExternalServiceError(
                 "Groq API key is required to run the financial AI assistant."

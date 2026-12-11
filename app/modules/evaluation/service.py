@@ -5,6 +5,7 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_security import ai_rate_limiter
 from app.core.exceptions import AppError
 from app.models.user import User
 from app.modules.agent.schemas import AgentQuestionRequest
@@ -165,6 +166,7 @@ class EvaluationService:
         cases: list[AgentEvalCase] | None = None,
     ) -> AgentEvalReport:
         """Run end-to-end LangGraph benchmark cases and report precision/recall/pass metrics."""
+        ai_rate_limiter.check_and_consume(user_id=user.id, scope="agent_evaluation")
         active_cases = cases if cases is not None else default_agent_eval_cases()
         case_results: list[AgentEvalCaseResult] = []
 
@@ -181,6 +183,7 @@ class EvaluationService:
                         max_steps=case.max_steps,
                         include_trace=True,
                     ),
+                    enforce_rate_limit=False,
                 )
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                 actual_tools = list(resp.used_tools)

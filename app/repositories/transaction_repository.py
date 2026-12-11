@@ -24,6 +24,16 @@ class TransactionRepository(BaseRepository[Transaction]):
 
     model = Transaction
 
+    async def category_transaction_counts(self, user_id: uuid.UUID) -> dict[str | None, int]:
+        """Count all user transactions grouped by their stored category (including null)."""
+        stmt = (
+            select(Transaction.category, func.count(Transaction.id))
+            .where(Transaction.user_id == user_id)
+            .group_by(Transaction.category)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return {category: int(count) for category, count in rows}
+
     async def get_by_id_for_user(
         self,
         transaction_id: uuid.UUID,
@@ -324,6 +334,57 @@ class TransactionRepository(BaseRepository[Transaction]):
         )
         if account_id is not None:
             stmt = stmt.where(Transaction.account_id == account_id)
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_unmatched_assistant_transactions_for_statement(
+        self,
+        user_id: uuid.UUID,
+        account_id: uuid.UUID,
+        *,
+        start_at: datetime,
+        end_at: datetime,
+        represented_ids: set[uuid.UUID],
+    ) -> list[Transaction]:
+        """Find unconfirmed assistant entries omitted from a complete statement period."""
+        assistant_source = (
+            select(TransactionSource.id)
+            .where(
+                TransactionSource.transaction_id == Transaction.id,
+                TransactionSource.user_id == user_id,
+                TransactionSource.source_type == TransactionSourceType.MANUAL_NL,
+            )
+            .exists()
+        )
+        statement_source = (
+            select(TransactionSource.id)
+            .where(
+                TransactionSource.transaction_id == Transaction.id,
+                TransactionSource.user_id == user_id,
+                TransactionSource.statement_id.is_not(None),
+                TransactionSource.source_type.in_(
+                    [
+                        TransactionSourceType.BANK_STATEMENT_LINE,
+                        TransactionSourceType.CARD_STATEMENT_LINE,
+                    ]
+                ),
+            )
+            .exists()
+        )
+        stmt = (
+            select(Transaction)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.account_id == account_id,
+                Transaction.occurred_at >= start_at,
+                Transaction.occurred_at <= end_at,
+                assistant_source,
+                ~statement_source,
+            )
+            .options(selectinload(Transaction.account))
+        )
+        if represented_ids:
+            stmt = stmt.where(Transaction.id.not_in(represented_ids))
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 

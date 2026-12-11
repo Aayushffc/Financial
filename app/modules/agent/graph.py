@@ -4,15 +4,17 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_security import redact_sensitive_financial_text
 from app.core.config import settings
-from app.core.exceptions import AppError, DomainValidationError
+from app.core.exceptions import AppError, DomainValidationError, UnauthorizedError
+from app.db.session import async_session_factory
 from app.infra.llm.client import GroqLLMClient
 from app.models.financial_account import AccountType, FinancialAccount
 from app.models.transaction import (
@@ -21,10 +23,12 @@ from app.models.transaction import (
     TransactionKind,
     TransactionStatus,
 )
+from app.models.transaction_source import TransactionSourceType
 from app.models.user import User
 from app.modules.agent.prompts import build_agent_system_prompt
 from app.modules.agent.schemas import (
     AgentAnswerResponse,
+    AgentQuestionRequest,
     AgentToolTraceItem,
     TokenUsageSummary,
 )
@@ -32,6 +36,7 @@ from app.modules.ai_tools.registry import FinancialToolRegistry, resolve_categor
 from app.modules.ai_tools.schemas import ToolInvocationResult
 from app.modules.rag.schemas import DocumentCitation
 from app.repositories.account_repository import FinancialAccountRepository
+from app.repositories.user_repository import UserRepository
 from app.schemas.account import FinancialAccountCreate
 from app.schemas.transaction import TransactionCreate
 from app.services.account_service import AccountService
@@ -55,6 +60,19 @@ class AgentGraphState(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+
+
+class FinancialAgentRuntimeContext(TypedDict):
+    """Per-run account scope supplied by LangGraph Studio."""
+
+    user_email: str
+
+
+class FinancialAgentDevInput(TypedDict):
+    """Keep internal workflow state out of the Studio input form."""
+
+    question: str
+    max_steps: NotRequired[int]
 
 
 def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -105,6 +123,62 @@ def _compute_confidence(
     if len(successes) == len(trace) and not warnings:
         return "high"
     return "medium"
+
+
+def _curated_tool_call(question: str) -> tuple[str, dict[str, Any]] | None:
+    """Select deterministic tools for common, unambiguous finance questions."""
+    text = question.lower()
+    if "statement" in text and any(
+        term in text for term in ("fee", "fees", "maintenance", "late payment")
+    ):
+        return "search_financial_documents", {"question": question}
+    if any(
+        term in text
+        for term in ("bank balance", "account balance", "liabilit", "net position")
+    ):
+        return "get_account_balances", {}
+    if "credit card" in text and any(
+        term in text
+        for term in ("utilization", "utilisation", "due date", "payment due", "credit limit")
+    ):
+        return "get_credit_cards_summary", {}
+    if any(term in text for term in ("subscription", "subscriptions", "emi", "bill", "bills")) and any(
+        term in text for term in ("due", "upcoming", "next ", "coming")
+    ):
+        return "get_recurring_and_upcoming", {"horizon_days": 30}
+    if any(
+        term in text
+        for term in ("compare", "more than", "less than", "month before", "previous month")
+    ) and any(
+        term in text for term in ("spend", "spent", "spending")
+    ):
+        category = None
+        if any(term in text for term in ("food", "dining", "restaurant")):
+            category = "Food and dining"
+        elif "grocer" in text:
+            category = "Groceries"
+        args = {"category": category} if category else {}
+        return "compare_spending_periods", args
+    return None
+
+
+def _tool_result_fallback(messages: list[dict[str, Any]], tool_name: str) -> str | None:
+    """Render the last successful tool payload if LLM synthesis is unavailable."""
+    for message in reversed(messages):
+        if message.get("role") != "tool":
+            continue
+        try:
+            payload = json.loads(str(message.get("content") or "{}"))
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and "error" not in payload:
+            data = payload.get("data", payload)
+            return (
+                f"I checked your data with `{tool_name}`. The AI summary service is unavailable, "
+                "so here is the verified tool result:\n\n"
+                f"```json\n{json.dumps(data, ensure_ascii=False, indent=2, default=str)}\n```"
+            )
+    return None
 
 
 class _AgentRecordTransactionInput(BaseModel):
@@ -280,6 +354,7 @@ async def _execute_agent_record_transaction(
             status=TransactionStatus.POSTED,
             adjust_account_balance=True,
         ),
+        implicit_source_type=TransactionSourceType.MANUAL_NL,
     )
     updated_account = await FinancialAccountRepository(session).get_by_id_for_user(
         target_account.id,
@@ -321,20 +396,81 @@ async def _execute_agent_record_transaction(
     )
 
 
+def _configured_user_email(runtime: Runtime[FinancialAgentRuntimeContext]) -> str:
+    context = runtime.context
+    configured_email = context.get("user_email") if context else None
+    if not isinstance(configured_email, str) or not configured_email.strip():
+        raise UnauthorizedError(
+            "Set context.user_email to an existing FinSight account email."
+        )
+    return configured_email.strip()
+
+
+async def _get_active_dev_user(session: AsyncSession, email: str) -> User:
+    user = await UserRepository(session).get_by_email(email)
+    if user is None or not user.is_active:
+        raise UnauthorizedError("LangGraph development user does not exist or is inactive.")
+    return user
+
+
 def build_financial_agent_graph(
     *,
-    user: User,
-    session: AsyncSession,
-    registry: FinancialToolRegistry,
-    llm_client: GroqLLMClient,
+    user: User | None = None,
+    session: AsyncSession | None = None,
+    registry: FinancialToolRegistry | None = None,
+    llm_client: GroqLLMClient | None = None,
+    include_initializer: bool = False,
 ) -> Any:
-    """Compile a user-scoped LangGraph StateGraph coordinating SQL + RAG tools."""
-    openai_tools = [*registry.to_openai_tools(), _RECORD_TRANSACTION_OPENAI_TOOL]
+    """Compile the user-scoped workflow for the API or LangGraph Studio."""
+    if (user is None) != (session is None):
+        raise ValueError("user and session must either both be provided or both be omitted.")
+    if user is None and not include_initializer:
+        raise ValueError("Dynamic user lookup requires the graph initializer.")
+
+    active_registry = registry or FinancialToolRegistry()
+    active_llm_client = llm_client or GroqLLMClient()
+    openai_tools = [*active_registry.to_openai_tools(), _RECORD_TRANSACTION_OPENAI_TOOL]
+
+    async def initialize_node(
+        state: AgentGraphState,
+        runtime: Runtime[FinancialAgentRuntimeContext],
+    ) -> dict[str, Any]:
+        configured_email = _configured_user_email(runtime)
+        async with async_session_factory() as init_session:
+            active_user = await _get_active_dev_user(init_session, configured_email)
+            request = AgentQuestionRequest(
+                question=state.question,
+                max_steps=state.max_steps,
+            )
+            initial_state = create_initial_agent_state(
+                question=request.question,
+                max_steps=request.max_steps,
+                default_currency=active_user.default_currency,
+            )
+            return initial_state.model_dump()
 
     async def planner_node(state: AgentGraphState) -> dict[str, Any]:
         """Ask Groq whether to invoke tools or produce the final grounded answer."""
         messages = list(state.messages)
         allow_more_tools = state.step_count < state.max_steps
+
+        if allow_more_tools and state.step_count == 0:
+            selected = _curated_tool_call(state.question)
+            if selected is not None:
+                tool_name, arguments = selected
+                return {
+                    "max_steps": 1,
+                    "pending_tool_calls": [
+                        {
+                            "id": "deterministic_finance_route",
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "arguments": json.dumps(arguments),
+                            },
+                        }
+                    ]
+                }
 
         if not allow_more_tools:
             synthesis_messages = [
@@ -347,12 +483,28 @@ def build_financial_agent_graph(
                     ),
                 },
             ]
-            completion = await llm_client.chat_with_tools(
-                messages=synthesis_messages,
-                tools=None,
-                tool_choice=None,
-                temperature=0.0,
-            )
+            try:
+                completion = await active_llm_client.chat_with_tools(
+                    messages=synthesis_messages,
+                    tools=None,
+                    tool_choice=None,
+                    temperature=0.0,
+                )
+            except AppError:
+                fallback = (
+                    _tool_result_fallback(messages, state.used_tools[-1])
+                    if state.used_tools
+                    else None
+                )
+                if fallback is None:
+                    raise
+                warning = "AI synthesis was unavailable; returned the verified tool result directly."
+                return {
+                    "messages": messages,
+                    "pending_tool_calls": [],
+                    "warnings": [*state.warnings, warning],
+                    "final_answer": fallback,
+                }
             return {
                 "messages": [*messages, completion.raw_message],
                 "pending_tool_calls": [],
@@ -363,7 +515,7 @@ def build_financial_agent_graph(
                 or "Unable to synthesize an answer from the retrieved financial evidence.",
             }
 
-        completion = await llm_client.chat_with_tools(
+        completion = await active_llm_client.chat_with_tools(
             messages=messages,
             tools=openai_tools,
             tool_choice="auto",
@@ -397,8 +549,12 @@ def build_financial_agent_graph(
             return "execute_tools"
         return "finalize"
 
-    async def execute_tools_node(state: AgentGraphState) -> dict[str, Any]:
-        """Execute pending read-only tools strictly scoped to ``user`` and ``session``."""
+    async def execute_tools_with_dependencies(
+        state: AgentGraphState,
+        active_user: User,
+        active_session: AsyncSession,
+    ) -> dict[str, Any]:
+        """Execute pending tools with dependencies scoped to one active user."""
         next_step = state.step_count + 1
         messages = list(state.messages)
         trace = list(state.trace)
@@ -466,14 +622,14 @@ def build_financial_agent_graph(
             try:
                 if tool_name == "record_transaction":
                     result = await _execute_agent_record_transaction(
-                        user=user,
-                        session=session,
+                        user=active_user,
+                        session=active_session,
                         raw_args=parsed_args,
                     )
                 else:
-                    result = await registry.invoke(
-                        user=user,
-                        session=session,
+                    result = await active_registry.invoke(
+                        user=active_user,
+                        session=active_session,
                         tool_name=tool_name,
                         arguments=parsed_args,
                     )
@@ -555,6 +711,18 @@ def build_financial_agent_graph(
             "warnings": warnings,
         }
 
+    async def execute_tools_node(
+        state: AgentGraphState,
+        runtime: Runtime[FinancialAgentRuntimeContext],
+    ) -> dict[str, Any]:
+        if user is not None and session is not None:
+            return await execute_tools_with_dependencies(state, user, session)
+
+        configured_email = _configured_user_email(runtime)
+        async with async_session_factory() as run_session:
+            active_user = await _get_active_dev_user(run_session, configured_email)
+            return await execute_tools_with_dependencies(state, active_user, run_session)
+
     def finalize_node(state: AgentGraphState) -> dict[str, Any]:
         """Deduplicate document citations into readable source references."""
         sources = list(state.sources)
@@ -565,12 +733,22 @@ def build_financial_agent_graph(
                 sources.append(ref)
         return {"sources": sources}
 
-    workflow = StateGraph(AgentGraphState)
+    workflow = StateGraph(
+        AgentGraphState,
+        context_schema=FinancialAgentRuntimeContext if include_initializer else None,
+        input_schema=FinancialAgentDevInput if include_initializer else None,
+    )
+    if include_initializer:
+        workflow.add_node("initialize", initialize_node)
     workflow.add_node("planner", planner_node)
     workflow.add_node("execute_tools", execute_tools_node)
     workflow.add_node("finalize", finalize_node)
 
-    workflow.add_edge(START, "planner")
+    if include_initializer:
+        workflow.add_edge(START, "initialize")
+        workflow.add_edge("initialize", "planner")
+    else:
+        workflow.add_edge(START, "planner")
     workflow.add_conditional_edges(
         "planner",
         route_after_planner,

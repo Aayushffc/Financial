@@ -357,6 +357,8 @@ class TransactionService:
         self,
         user: User,
         payload: TransactionCreate,
+        *,
+        implicit_source_type: TransactionSourceType = TransactionSourceType.MANUAL_FORM,
     ) -> TransactionCreateResponse:
         """Create a canonical Transaction with idempotent source handling and duplicate hints."""
         account = await self.account_repo.get_by_id_for_user(
@@ -433,10 +435,14 @@ class TransactionService:
                 user_id=user.id,
                 transaction_id=tx.id,
                 raw_financial_record_id=None,
-                source_type=TransactionSourceType.MANUAL_FORM,
-                external_ref=f"manual:{tx.id}",
+                source_type=implicit_source_type,
+                external_ref=f"{implicit_source_type.value}:{tx.id}",
                 is_primary=True,
-                raw_text=None,
+                raw_text=(
+                    "Recorded by the AI assistant"
+                    if implicit_source_type == TransactionSourceType.MANUAL_NL
+                    else None
+                ),
                 extracted_amount=payload.amount,
                 extracted_currency=payload.currency,
                 extracted_at=payload.occurred_at,

@@ -21,12 +21,14 @@ class CategoryDefinitionResponse(BaseModel):
     name: str
     description: str
     subcategories: list[str]
+    transaction_count: int = 0
 
 
 class CategoryTaxonomyResponse(BaseModel):
     """Full supported canonical category taxonomy."""
 
     categories: list[CategoryDefinitionResponse]
+    uncategorized_transaction_count: int = 0
 
 
 class TransactionCategorizeRequest(BaseModel):

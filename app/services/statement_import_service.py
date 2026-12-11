@@ -369,12 +369,19 @@ class StatementImportService:
         already_imported_count = 0
         matched_gmail_count = 0
         new_count = 0
+        truncated_description_rows: list[int] = []
 
         for line in parsed.lines:
+            # PDF text extraction can merge a page region into one very long narration.
+            # The shared normalization/classification APIs intentionally cap descriptions;
+            # bound their inputs without discarding the full text shown in the review preview.
+            normalization_description = line.description[:2000]
+            if len(line.description) > 2000:
+                truncated_description_rows.append(line.row_index)
             norm_res = normalize_transaction_data(
                 TransactionNormalizeRequest(
-                    description=line.description,
-                    merchant_name=line.merchant_hint,
+                    description=normalization_description,
+                    merchant_name=line.merchant_hint[:255] if line.merchant_hint else None,
                     amount=line.amount,
                     currency=detected_acc.currency,
                     occurred_at=_day_midday_utc(line.occurred_at),
@@ -382,7 +389,7 @@ class StatementImportService:
                     payment_method=line.payment_method_hint.value
                     if line.payment_method_hint
                     else None,
-                    reference_number=line.reference_number,
+                    reference_number=(line.reference_number[:64] if line.reference_number else None),
                 )
             )
             pm = (
@@ -394,7 +401,8 @@ class StatementImportService:
                     else PaymentMethod.BANK_TRANSFER
                 )
             )
-            cleaned_merchant = norm_res.cleaned_merchant_name or line.merchant_hint
+            merchant_candidate = (norm_res.cleaned_merchant_name or line.merchant_hint or "").strip()
+            cleaned_merchant = merchant_candidate if len(merchant_candidate) <= 160 else None
             cleaned_desc = norm_res.normalized_description or line.description
 
             # Determine kind cleanly (self-transfer / card bill / refund / income / expense)
@@ -437,7 +445,7 @@ class StatementImportService:
                 user,
                 TransactionCategorizeRequest(
                     merchant_name=cleaned_merchant,
-                    description=line.description,
+                    description=normalization_description,
                     amount=line.amount,
                     direction=line.direction,
                     kind=kind,
@@ -515,6 +523,14 @@ class StatementImportService:
             )
 
         warnings = list(parsed.warnings)
+        if truncated_description_rows:
+            row_list = ", ".join(str(row) for row in truncated_description_rows[:10])
+            more_rows = len(truncated_description_rows) - 10
+            suffix = f" (+{more_rows} more)" if more_rows > 0 else ""
+            warnings.append(
+                "Long extracted descriptions were shortened for transaction analysis on row(s) "
+                f"{row_list}{suffix}; the full text remains visible in the import preview."
+            )
         val_status, comp_close, disc, run_mismatches = _validate_statement_math(
             meta=parsed.metadata,
             lines=parsed.lines,
@@ -684,6 +700,12 @@ class StatementImportService:
         created_count = 0
         matched_count = 0
         skipped_count = 0
+        removed_assistant_transactions = 0
+        statement_represented_ids = {
+            line.matched_transaction_id
+            for line in payload.lines
+            if line.matched_transaction_id is not None
+        }
         anchor_before_commit = account.balance_as_of
         merchant_cache: dict[str, tuple[uuid.UUID | None, str | None]] = {}
 
@@ -842,6 +864,27 @@ class StatementImportService:
                     )
                 created_count += 1
 
+        # A complete statement period is authoritative for assistant-recorded estimates.
+        # Remove only assistant entries for this account and period that no statement row
+        # matched. Transactions with another statement source are protected by the repo query.
+        if payload.statement_period_start is not None and payload.statement_period_end is not None:
+            stale_assistant = await self.tx_repo.list_unmatched_assistant_transactions_for_statement(
+                user.id,
+                account.id,
+                start_at=datetime.combine(payload.statement_period_start, time.min, tzinfo=UTC),
+                end_at=datetime.combine(payload.statement_period_end, time.max, tzinfo=UTC),
+                represented_ids=statement_represented_ids,
+            )
+            for stale_tx in stale_assistant:
+                _apply_account_balance_delta(
+                    account,
+                    direction=stale_tx.direction,
+                    amount=stale_tx.amount,
+                    invert=True,
+                )
+                await self.tx_repo.delete_by_id_direct(stale_tx.id, user.id)
+                removed_assistant_transactions += 1
+
         # Apply authoritative account balance from statement closing_balance when newer
         if payload.update_account_balance and payload.closing_balance is not None:
             stmt_end = payload.statement_period_end or datetime.now(UTC).date()
@@ -892,6 +935,7 @@ class StatementImportService:
             created_transactions=created_count,
             matched_email_transactions=matched_count,
             skipped_already_imported=skipped_count,
+            removed_assistant_transactions=removed_assistant_transactions,
             rag_document_id=rag_doc_id,
             embedded_chunks=embedded_chunks,
         )

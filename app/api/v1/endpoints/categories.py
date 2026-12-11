@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from app.api.dependencies import CurrentUser, DbSession
+from app.repositories.transaction_repository import TransactionRepository
 from app.schemas.categorization import (
     CategoryTaxonomyResponse,
     TransactionCategorizationResult,
@@ -34,10 +35,13 @@ CategorizationServiceDep = Annotated[
     response_model=CategoryTaxonomyResponse,
     summary="List canonical transaction categories and subcategories",
 )
-async def list_categories(current_user: CurrentUser) -> CategoryTaxonomyResponse:
-    """Return the canonical FinSight category taxonomy."""
-    _ = current_user
-    return get_category_taxonomy()
+async def list_categories(
+    current_user: CurrentUser,
+    session: DbSession,
+) -> CategoryTaxonomyResponse:
+    """Return the canonical category taxonomy with counts from the user's ledger."""
+    counts = await TransactionRepository(session).category_transaction_counts(current_user.id)
+    return get_category_taxonomy(counts)
 
 
 @router.post(

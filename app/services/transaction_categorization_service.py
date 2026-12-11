@@ -221,17 +221,22 @@ def infer_meal_context(occurred_at: datetime | None) -> MealContext | None:
     return MealContext.LATE_NIGHT
 
 
-def get_category_taxonomy() -> CategoryTaxonomyResponse:
-    """Return the canonical category taxonomy."""
+def get_category_taxonomy(
+    transaction_counts: dict[str | None, int] | None = None,
+) -> CategoryTaxonomyResponse:
+    """Return the canonical category taxonomy with optional user transaction counts."""
+    counts = transaction_counts or {}
     return CategoryTaxonomyResponse(
         categories=[
             CategoryDefinitionResponse(
                 name=spec.name,
                 description=spec.description,
                 subcategories=list(spec.subcategories),
+                transaction_count=counts.get(spec.name, 0),
             )
             for spec in CANONICAL_CATEGORY_SPECS
-        ]
+        ],
+        uncategorized_transaction_count=counts.get(None, 0),
     )
 
 
