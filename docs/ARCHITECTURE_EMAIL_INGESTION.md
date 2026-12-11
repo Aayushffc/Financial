@@ -1,73 +1,53 @@
-# Email Ingestion & Attachment Intelligence Architecture
+# Gmail connections and email ingestion
 
-FinSight AI connects read-only to Gmail via OAuth2, synchronizes financial messages incrementally, filters out noise/OTPs, extracts transaction candidates, and inspects PDF/CSV attachments strictly in memory without persisting raw binary files.
+Gmail is an optional read-only evidence source. OAuth and sync are separate from the canonical transaction ledger: fetched messages are stored as raw financial records, then classified/extracted/reviewed before a transaction is promoted or matched.
 
----
+## OAuth and connection lifecycle
 
-## End-to-End Ingestion Pipeline
+1. The signed OAuth state binds a short-lived CSRF nonce and the initiating user.
+2. The API exchanges the authorization code, encrypts access/refresh credentials with Fernet, and stores a `FinancialConnection` plus `OAuthCredential`.
+3. Gmail scopes request read-only access. Token refresh is performed by the integration client when needed.
+4. `verify` checks the live Gmail profile. Disconnect attempts token revocation, scrubs stored credentials, and marks the connection disconnected.
 
-```mermaid
-flowchart TB
-    O["GET /integrations/gmail/connect"] --> CB["GET /integrations/gmail/callback"]
-    CB --> FC["FinancialConnection + Encrypted OAuthCredential"]
-    FC --> SYNC["POST /ingestion/gmail/sync"]
+`GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` must be configured together. `GMAIL_REDIRECT_URI` must exactly match the URI registered with Google and the app route `/api/v1/integrations/gmail/callback`. OAuth credential encryption uses `TOKEN_ENCRYPTION_KEY` when set or a derived key from `SECRET_KEY`; production should keep a stable strong key.
 
-    subgraph SyncEngine["EmailSyncService"]
-        JOB["Create IngestionJob (running)"]
-        MODE{"Has historyId & !full_sync?"}
-        MODE -->|Yes| HIST["Gmail history.list (incremental)"]
-        MODE -->|No| QUERY["Gmail messages.list (financial queries + lookback_days)"]
-        HIST --> DEDUP{"Already stored source_message_id?"}
-        QUERY --> DEDUP
-        DEDUP -->|Yes| SKIP["Increment skipped_existing_count"]
-        DEDUP -->|No| SAVE["Save RawFinancialRecord + EmailAttachment metadata"]
-    end
+## Sync modes and jobs
 
-    SAVE --> CLS["EmailClassificationService"]
-    CLS -->|"transactional / bill_or_statement"| EXT["TransactionExtractionService (Regex + Optional Groq Fallback)"]
-    CLS -->|"otp / promotional / ignored"| IGN["Mark classification & skip extraction"]
-    SAVE --> ATT["POST /ingestion/records/{id}/attachments/{att_id}/inspect"]
-    ATT --> RAM["Download Bytes in RAM -> SHA-256 -> pypdf Metadata -> Discard Bytes"]
-```
+`EmailSyncService` supports an initial/lookback query and incremental history-based sync when a Gmail `historyId` cursor is available. Full backfill requests can fetch paginated results and checkpoint page progress. Source message identifiers make repeated syncs idempotent. `EmailSync` stores durable connection-level cursor state; each attempt and its counters/checkpoints live in `IngestionJob`.
 
----
+The synchronous sync endpoint is useful for bounded requests. Large/full backfills are queued and need `uv run finance worker`. The worker atomically claims `pending`, retryable `failed`, or stale `running` work with PostgreSQL `FOR UPDATE SKIP LOCKED`, processes it, and updates status/counters. Failed jobs can be retried from their saved checkpoint. The worker health endpoint is a liveness check, not proof that a particular job completed.
 
-## Core Data Models
-
-| Model | File | Purpose |
-|---|---|---|
-| `FinancialConnection` | [financial_connection.py](file:///d:/FDE_Training/Financial/app/models/financial_connection.py) | Stores Gmail account email, status (`connected`, `disconnected`, `error`), and tenant ownership |
-| `OAuthCredential` | [oauth_credential.py](file:///d:/FDE_Training/Financial/app/models/oauth_credential.py) | Stores Fernet-encrypted `access_token` and `refresh_token` with expiry timestamp |
-| `EmailSync` | [email_sync.py](file:///d:/FDE_Training/Financial/app/models/email_sync.py) | 1:1 sync state tracking `last_history_id`, `sync_query`, `initial_sync_lookback_days`, and `last_synced_at` |
-| `IngestionJob` | [ingestion_job.py](file:///d:/FDE_Training/Financial/app/models/ingestion_job.py) | Tracks job status, per-stage counters, and `page_token_checkpoint` for resumable retries |
-| `RawFinancialRecord` | [raw_financial_record.py](file:///d:/FDE_Training/Financial/app/models/raw_financial_record.py) | Idempotent raw email store (`source_message_id`, headers, snippet/body, classification, extracted JSON) |
-| `EmailAttachment` | [email_attachment.py](file:///d:/FDE_Training/Financial/app/models/email_attachment.py) | Attachment metadata only (`filename`, `mime_type`, `file_size`, `content_hash`, `is_password_protected`, `password_hint`) |
-
----
-
-## Pipeline Stages & State Transitions
+## Message and attachment stages
 
 ```mermaid
 stateDiagram-v2
-    [*] --> fetched: Email stored in RawFinancialRecord
-    fetched --> classified: EmailClassificationService
-    classified --> extracted: TransactionExtractionService (success)
-    classified --> ignored: OTP / promotional / noise
-    classified --> failed: Extraction error
-    failed --> extracted: POST /ingestion/records/retry-failed
+  [*] --> fetched
+  fetched --> classified: classify message
+  fetched --> ignored: OTP/noise shortcut
+  classified --> extracted: deterministic extraction succeeds
+  classified --> failed: extraction failure
+  classified --> ignored: promotional/irrelevant
+  failed --> extracted: explicit retry succeeds
 ```
 
-### Security & Storage Principles
-1. **Read-Only Gmail Scope**: Requests `https://www.googleapis.com/auth/gmail.readonly` only.
-2. **Signed OAuth State**: `create_oauth_state` signs a 10-minute expiring HMAC token containing `user_id` and nonce to prevent CSRF.
-3. **Encrypted Credentials at Rest**: Tokens are encrypted with `Fernet` using `TOKEN_ENCRYPTION_KEY` (or a SHA-256-derived key from `SECRET_KEY` when `TOKEN_ENCRYPTION_KEY` is unset).
-4. **No Binary File Storage**: Attachments inspected via `attachment_inspector.py` are fetched into RAM only to compute `SHA-256` hashes, detect PDF encryption/password hints, and inspect structure — binary payloads are discarded immediately.
+`EmailClassificationService` marks message purpose (for example bank/card alert, statement/bill, promotional, OTP, ignored). `TransactionExtractionService` extracts candidate amount/date/direction/account/payment/merchant data using deterministic parsing and optional Groq fallback. Extraction does not mean the raw email is already a canonical transaction; the Review Queue and promotion/matching logic govern that transition.
 
----
+`RawFinancialRecord` stores message metadata/body/extraction state under a retention deadline. `EmailAttachment` stores metadata and processing state, not a local binary file. Attachment inspection or statement preview fetches bytes from Gmail into memory, calculates a hash, detects format/encryption, and discards the raw bytes after processing. A password is supplied for the individual operation and should not be persisted as attachment metadata.
 
-## Key Service Modules
-- [integration_service.py](file:///d:/FDE_Training/Financial/app/services/integration_service.py) — OAuth flow, live profile verification, token refresh, and revocation.
-- [email_sync_service.py](file:///d:/FDE_Training/Financial/app/services/ingestion/email_sync_service.py) — Incremental `historyId` / query sync, checkpointed retries, and attachment inspection.
-- [email_classification_service.py](file:///d:/FDE_Training/Financial/app/services/ingestion/email_classification_service.py) — Classifies raw emails before extraction or RAG promotion.
-- [transaction_extraction_service.py](file:///d:/FDE_Training/Financial/app/services/ingestion/transaction_extraction_service.py) — Deterministic parser with optional Groq structured JSON fallback (`use_llm_fallback`).
-- [attachment_inspector.py](file:///d:/FDE_Training/Financial/app/services/ingestion/attachment_inspector.py) — In-memory inspection for PDFs and tabular attachments.
+## Data ownership and isolation
+
+Connections, credentials, sync state, jobs, raw records, and attachments are user-scoped. Composite foreign keys keep child rows under the same user as their parent. Every API read/write uses `CurrentUser`; caller-provided IDs are checked against that user. External Gmail identifiers are not treated as authorization.
+
+Retention duration is configured with `RAW_RECORD_RETENTION_DAYS`. Stored headers/body are processed through redaction/allowlisting helpers. Do not add credential, OTP, full PAN/CVV, or PDF password fields to logs. The raw email store is evidence with a lifecycle, not a permanent substitute for the canonical ledger.
+
+## Troubleshooting
+
+1. Check connection status and call `/integrations/{id}/verify`.
+2. Inspect `/ingestion/sync-state/{connection_id}` and the latest `/ingestion/jobs` entry.
+3. For a job, check status, error, counters, and checkpoint before retrying.
+4. Inspect a raw record's classification and processing status; run classify/extract/retry only for the intended scope.
+5. For missing ledger transactions, check extraction result and the Review Queue. For a Gmail statement PDF, use the Statements page attachment flow; for plain document Q&A, promote/index through Documents.
+
+Implementation: [`integration_service.py`](../app/services/integration_service.py), [`email_sync_service.py`](../app/services/ingestion/email_sync_service.py), [`email_classification_service.py`](../app/services/ingestion/email_classification_service.py), [`transaction_extraction_service.py`](../app/services/ingestion/transaction_extraction_service.py), [`attachment_inspector.py`](../app/services/ingestion/attachment_inspector.py), and [`gmail_sync_worker.py`](../app/services/ingestion/gmail_sync_worker.py).
+
+For the table constraints and indexes, see [Gmail persistence model](gmail-ingestion.md). For background worker setup see [Development](DEVELOPMENT.md#background-worker).

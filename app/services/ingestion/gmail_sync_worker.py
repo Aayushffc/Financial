@@ -86,8 +86,24 @@ async def _process_job(job_id: uuid.UUID) -> None:
 
 async def run_worker(*, poll_interval: float = 2.0, once: bool = False) -> None:
     """Continuously claim and process durable sync jobs, or process one job and exit."""
+    claim_failures = 0
     while True:
-        job_id = await _claim_next_job()
+        try:
+            job_id = await _claim_next_job()
+        except Exception:
+            claim_failures += 1
+            delay = min(max(poll_interval, 1.0) * (2 ** min(claim_failures - 1, 5)), 30.0)
+            logger.exception(
+                "Worker could not reach the database to claim a job; retrying in %.1f seconds (attempt %d).",
+                delay,
+                claim_failures,
+            )
+            if once:
+                raise
+            await asyncio.sleep(delay)
+            continue
+
+        claim_failures = 0
         if job_id is None:
             if once:
                 return
@@ -98,7 +114,13 @@ async def run_worker(*, poll_interval: float = 2.0, once: bool = False) -> None:
             await _process_job(job_id)
         except Exception as exc:
             logger.exception("Gmail sync worker failed on job %s.", job_id)
-            await _mark_unexpected_failure(job_id, exc)
+            try:
+                await _mark_unexpected_failure(job_id, exc)
+            except Exception:
+                logger.exception(
+                    "Could not save the failure for worker job %s. It will remain recoverable after the database returns.",
+                    job_id,
+                )
 
         if once:
             return

@@ -1,158 +1,75 @@
-# Financial Tracker API
+# FinSight AI backend
 
-A FastAPI + PostgreSQL backend for personal finance tracking, Gmail statement & alert ingestion, duplicate-aware spend capture, credit card billing cycle management, and agentic financial insights.
+FastAPI and PostgreSQL backend for the FinSight personal finance application. It owns authentication, accounts/cards, the transaction ledger, Gmail ingestion, CSV/PDF statements, reconciliation, recurring forecasts, document RAG, LangGraph assistant tools, MCP discovery, and evaluation.
 
-## Planned Capabilities
+## Documentation
 
-- **Email & Statement Ingestion**: Sync bank alerts, credit card alerts, and monthly statements from Gmail.
-- **Self-Transfer Detection**: Separate internal transfers between your own bank accounts from actual spending.
-- **Credit Card Tracking**: Track billing cycle durations, statement amounts, utilization, and upcoming due dates across all cards.
-- **Natural-Language Spend Capture**: Log quick entries (e.g., `"500 on fries"`) with automatic category, meal/time-of-day context, and payment mode inference.
-- **Smart Deduplication**: Reconcile manual entries (cash/UPI) against incoming bank or credit card emails to prevent double counting.
-- **Budgets, Scheduled Spends & Advisor**: Track total bank balances, recurring/scheduled spends, budget variance, savings, spending habits, predictions, and purchase-decision guidance.
+- [Backend docs hub](docs/README.md)
+- [Development and environment guide](docs/DEVELOPMENT.md)
+- [Features and workflows](docs/FEATURES_AND_WORKFLOWS.md)
+- [HTTP API reference](docs/API_REFERENCE.md)
+- [Domain model](docs/domain-model.md)
+- [Statement import](docs/STATEMENT_IMPORT_GUIDE.md)
+- [Gmail ingestion](docs/ARCHITECTURE_EMAIL_INGESTION.md)
+- [Ledger intelligence](docs/ARCHITECTURE_LEDGER_AND_TRANSACTION_INTELLIGENCE.md)
+- [RAG/document processing](docs/ARCHITECTURE_RAG_AND_DOCUMENT_INTELLIGENCE.md)
+- [AI/LangGraph/MCP/evaluation](docs/ARCHITECTURE_AI_AGENT_MCP_EVAL_SECURITY.md)
 
-## Project Structure
+## Requirements and local startup
 
-```text
-.
-├── alembic/                  # Database migrations (async PostgreSQL)
-├── app/
-│   ├── agents/               # AI spend parser, deduplicator, financial advisor
-│   ├── api/                  # FastAPI dependencies and versioned routers (v1)
-│   ├── core/                 # Settings, logging, security, exceptions
-│   ├── db/                   # SQLAlchemy declarative base and async session setup
-│   ├── infra/                # External integrations (Gmail, LLM clients)
-│   ├── models/               # SQLAlchemy ORM models
-│   ├── repositories/         # Data-access layer
-│   ├── schemas/              # Pydantic request/response schemas
-│   ├── services/             # Business logic
-│   ├── utils/                # Shared date/time and money helpers
-│   └── main.py               # FastAPI application entrypoint
-├── docs/                     # Architecture, domain, and API documentation
-├── tests/                    # Pytest unit, integration, and API test suites
-├── .env.example              # Environment variable template
-├── alembic.ini               # Alembic configuration
-└── pyproject.toml            # Project dependencies and tooling config
-```
+Requirements: Python 3.13+, PostgreSQL, and [`uv`](https://docs.astral.sh/uv/). Run these commands from this directory:
 
-## Prerequisites
-
-- Python `>=3.13`
-- PostgreSQL
-- [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
-
-## Local Setup
-
-1. **Install dependencies**
-
-   ```bash
-   uv sync
-   ```
-
-2. **Configure environment variables**
-
-   ```bash
-   cp .env.example .env
-   ```
-
-   Update `DATABASE_URL` and API credentials in `.env`.
-
-3. **Run database migrations**
-
-   ```bash
-   uv run alembic upgrade head
-   ```
-
-4. **Start the development server**
-
-   ```bash
-   uv run dev
-   ```
-
-5. **Start the Gmail backfill worker in a second terminal**
-
-   ```bash
-   uv run finance worker
-   ```
-
-   Queue a full Gmail backfill with `POST /api/v1/ingestion/gmail/sync/jobs` and poll
-   `GET /api/v1/ingestion/jobs/{job_id}` for status and message counts. The backfill uses
-   the configured Gmail search query and continues through all matching pages; the existing
-   `POST /api/v1/ingestion/gmail/sync` endpoint remains synchronous and capped at 500 messages.
-
-## LangGraph Studio (local development)
-
-The project includes a LangGraph CLI graph for local assistant development. `uv sync` installs
-the default development dependency group, including the CLI. Configure `.env`, activate the
-project environment, then run:
-
-```bash
+```powershell
 uv sync
-langgraph dev
+Copy-Item .env.example .env
+# Edit .env: set DATABASE_URL and a development SECRET_KEY.
+uv run finance db check
+uv run alembic upgrade head
+uv run dev
 ```
 
-For each graph run, provide `context.user_email` with the email of an existing, active
-FinSight user. This scopes the database tools to that user's financial data; it is not a
-permanent environment setting. The graph connects to the configured PostgreSQL database and
-requires the same AI credentials as the API, such as `GROQ_API_KEY` and, for document RAG,
-`GEMINI_API_KEY`.
+The API listens at `http://127.0.0.1:8000`; OpenAPI UI is at `/docs`. Start a second process for durable imports and Gmail backfills:
 
-Studio's canvas exposes the assistant workflow as `initialize`, `planner`, `execute_tools`,
-and `finalize` nodes. Tool calls are grouped in `execute_tools`. Requests sent to the FastAPI
-chat endpoint do not appear as runs in the local LangGraph Dev server: the API invokes the
-same workflow directly. The API's LangGraph runs are sent to LangSmith when tracing is enabled
-and the credentials are valid. Local `.env` values are loaded into the process environment
-without overriding values already set by the shell.
+```powershell
+uv run finance worker
+```
 
-LangSmith tracing is enabled by the `LANGCHAIN_*` settings in `.env`. Traces may contain
-questions and financial context sent through the assistant; only enable remote tracing if
-that data handling is acceptable for your account.
+Without a running worker, queued jobs remain pending. The worker and API must share the same database and compatible application version.
 
-## Render Deployment
+For the browser app, see [`../Finance_FE/README.md`](../Finance_FE/README.md). The monorepo startup entry point is [`../README.md`](../README.md).
 
-The backend includes a `Dockerfile` and `render.yaml` Blueprint for two Render Web Services:
+## Configuration
 
-- **API** runs `uvicorn` and uses `/api/v1/health` for its health check.
-- **Worker** runs the PostgreSQL-backed job poller and a lightweight `/health` HTTP endpoint
-  on Render's `PORT`.
+`app/core/config.py` defines typed settings and production validations. Important variables in `.env.example` include:
 
-To deploy:
+- `DATABASE_URL`, connection pool settings, and `DB_ECHO`.
+- `SECRET_KEY`, `TOKEN_ENCRYPTION_KEY`, JWT expiry.
+- `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, redirect URI, scope, lookback, and raw-record retention.
+- `GROQ_API_KEY`/`LLM_MODEL` for assistant planning and synthesis.
+- `GEMINI_API_KEY`/`EMBEDDING_MODEL`/dimensions for document embeddings.
+- AI rate limit, tool-call budget, timeout, default currency, and timezone.
+- Optional `LANGCHAIN_*` tracing settings.
 
-1. Connect the backend repository to Render and deploy using the Blueprint in `render.yaml`.
-   Both services use the same Docker image and shared environment variable group. Render
-   generates a `SECRET_KEY` for each service; the API's key is used for signing its tokens.
-2. Set `DATABASE_URL` to your Neon PostgreSQL connection string when prompted for each
-   service. Use Neon's pooled connection string for these long-running services and include
-   `sslmode=require`; the application normalizes Neon/libpq URL parameters for `asyncpg`.
-3. The Blueprint sets `CORS_ORIGINS` to
-   `["https://finance-fe-seven.vercel.app"]` and `FRONTEND_URL` to
-   `https://finance-fe-seven.vercel.app`. These are the frontend origin, not the API or
-   worker URL. If the frontend domain changes, update both values in Render's API service
-   Environment settings and in this Blueprint.
-4. Configure any needed API credentials in the shared environment group or on both services.
-   `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` must be set together. Set
-   `GMAIL_REDIRECT_URI` to the API service's public URL plus
-   `/api/v1/integrations/gmail/callback` when Gmail integration is enabled.
-5. After setting the environment variables, run migrations once from the API service shell:
+Do not commit `.env`. In production use strong generated secrets. If API and worker have different `SECRET_KEY` values, set the same stable `TOKEN_ENCRYPTION_KEY` for both so the worker can decrypt OAuth credentials encrypted by the API.
 
-   ```bash
-   uv run --no-sync finance db migrate
-   ```
+## Useful commands
 
-Use an always-on Render instance for the worker so it can continuously poll for jobs. The
-worker health endpoint reports process liveness; it does not replace checking the database.
-The API also exposes `/api/v1/health/db` for database connectivity checks.
-
-If a service still fails the production `SECRET_KEY` validation after a Blueprint sync,
-check its Environment settings for an existing service-level `SECRET_KEY`. Render preserves
-existing values during Blueprint sync, so remove an old weak value or replace it with a
-random value of at least 16 characters, then redeploy. The service-level value takes
-precedence over any environment group value.
-
-## Quality Checks
-
-```bash
-uv run pytest
+```powershell
+uv run finance db check       # verify database connection
+uv run finance db current     # show Alembic revision
+uv run alembic upgrade head   # apply migrations
+uv run finance config show    # print sanitized config summary
+uv run finance worker --once  # process one available job and exit
+uv run langgraph dev          # local LangGraph Studio server
 uv run ruff check .
 uv run mypy
+uv run pytest
 ```
+
+## Deployment shape
+
+`Dockerfile` builds the API runtime. `render.yaml` declares separate Render API and worker services using the same image. The API health check is `/api/v1/health`; the worker health check is `/health`. The worker health response checks process liveness only. Configure `DATABASE_URL` on both, `CORS_ORIGINS` and `FRONTEND_URL` for the deployed UI, Google OAuth credentials/callback if Gmail is enabled, and a shared `TOKEN_ENCRYPTION_KEY` when service-level `SECRET_KEY`s differ. Run migrations once before serving new code.
+
+The frontend is deployed independently (for example, on Vercel). Configure its `NEXT_PUBLIC_API_BASE_URL` and `NEXT_PUBLIC_API_V1_PREFIX`; configure backend CORS and OAuth redirect values to match the actual UI domain.
+
+See [Deployment and worker operations](docs/DEVELOPMENT.md#deployment) for fuller guidance.

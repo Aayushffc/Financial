@@ -1,65 +1,76 @@
-# Ledger & Transaction Intelligence Architecture (Phase 4)
+# Ledger and transaction intelligence
 
-The core financial ledger separates liquid assets from credit card liabilities, records multi-source transaction provenance, prevents transfer double-counting, and enriches records across five structured intelligence pipelines.
+The ledger is the structured source for balances and analytics. The central rule is one canonical `Transaction` per real-world event, with one or more `TransactionSource` rows documenting evidence and origin.
 
----
-
-## Core Financial Ledger Data Model
-
-```mermaid
-erDiagram
-    User ||--o{ FinancialAccount : owns
-    FinancialAccount ||--o| CreditCard : "links 1:1 (when credit_card)"
-    FinancialAccount ||--o{ Transaction : holds
-    Merchant ||--o{ MerchantAlias : has
-    Merchant ||--o{ Transaction : "categorizes / identifies"
-    Transaction ||--o{ TransactionSource : "evidenced by"
-    Transaction ||--o{ TransactionMatch : "reconciles / links"
-    FinancialAccount ||--o{ Statement : summarizes
-    FinancialAccount ||--o{ Transfer : "from / to"
-    FinancialAccount ||--o{ ScheduledSpend : schedules
-```
-
-### Sign & Double-Counting Rules
-- **Accounts (`GET /api/v1/accounts/summary`)**: `bank`, `cash`, and `wallet` aggregate into `total_liquid_assets`; `credit_card` accounts aggregate separately into `credit_card_outstanding` and `available_credit = credit_limit - max(outstanding, 0)`.
-- **Credit Card Cycles (`GET /api/v1/credit-cards/{id}/cycle`)**: Clamps short-month billing days cleanly (e.g., `statement_day=31` in February), computes active `[cycle_start, cycle_end]`, `next_statement_date`, `next_due_date`, net cycle spend, and utilization %.
-- **Transfers (`POST /api/v1/transfers`)**: Creates paired `debit` and `credit` transactions with `kind = "transfer"` or `"card_payment"`. Expense aggregations exclude these kinds so moving money or paying a credit card bill never inflates spending. Reversals (`POST /transfers/{id}/reverse`) append compensating entries rather than mutating history.
-
----
-
-## Phase 4 — Five Transaction Intelligence Batches
+## Data flow
 
 ```mermaid
 flowchart LR
-    RAW["Raw Narration / Extracted Candidate"] --> B1["Batch 1: Normalize Text, Clean Merchant, Currency, Refs"]
-    B1 --> B2["Batch 2: Resolve Canonical Merchant + Learn Alias"]
-    B2 --> B3["Batch 3: Categorize (Rules -> Merchant -> Optional LLM)"]
-    B3 --> B4["Batch 4: Match Duplicates, Refunds, Pending->Settled, Statements"]
-    B4 --> B5["Batch 5: Detect Recurring Patterns & Forecast Cashflow"]
+  FORM[Manual form] --> TX[Canonical Transaction]
+  CHAT[Assistant record_transaction] --> TX
+  EMAIL[Email extraction/review] --> TX
+  STMT[Statement import] --> TX
+  FORM --> SRC[TransactionSource]
+  CHAT --> SRC
+  EMAIL --> SRC
+  STMT --> SRC
+  SRC --> MATCH[TransactionMatch when reconciled]
+  TX --> REPORT[Balances, dashboard, card cycles, recurring]
+  TX --> TOOLS[User-scoped assistant SQL tools]
 ```
 
-### Batch 1 — Transaction Normalization
-- **Service**: [transaction_normalization_service.py](file:///d:/FDE_Training/Financial/app/services/transaction_normalization_service.py)
-- **What it does**: Strips UPI/POS/NEFT/IMPS banking noise, standardizes currency codes (`Rs`/`₹` -> `INR`) and UTC timestamps, extracts reference/UTR numbers, cleans merchant display strings, and **preserves original descriptions** in `notes`.
+The source row retains type, external reference, source text or extracted fields, timestamp, confidence, and optional statement/raw-email IDs. `(user_id, source_type, external_ref)` makes ingestion idempotent. The same event arriving in email and statement can therefore retain both sources without doubling ledger totals.
 
-### Batch 2 — Merchant Intelligence
-- **Service & Models**: [merchant_service.py](file:///d:/FDE_Training/Financial/app/services/merchant_service.py), [merchant.py](file:///d:/FDE_Training/Financial/app/models/merchant.py)
-- **What it does**: Resolves raw merchant text against built-in merchant catalogs and user-learned `MerchantAlias` rows using normalized keys and similarity scoring, binds `merchant_id`, associates default categories, and supports merging duplicate merchants (`POST /api/v1/merchants/{id}/merge`).
+## Accounts, balances, and cards
 
-### Batch 3 — Transaction Categorization
-- **Service**: [transaction_categorization_service.py](file:///d:/FDE_Training/Financial/app/services/transaction_categorization_service.py)
-- **Categories**: `Food and dining`, `Groceries`, `Shopping`, `Transportation`, `Rent and utilities`, `Entertainment`, `Healthcare`, `Salary and income`, `Transfers`.
-- **What it does**: Applies deterministic keyword/kind rules first, then resolved merchant category associations, then optional Groq LLM classification (`use_llm_fallback=true`) for uncertain items, recording confidence and provenance. Manual overrides (`POST /transactions/{id}/category-override`) teach the linked merchant for future transactions.
+`FinancialAccount` represents bank, cash, wallet, and credit-card accounts. `CreditCard` extends a credit-card account with network, last four digits, credit limit, statement day, due day, and grace period. A full PAN or CVV is not stored.
 
-### Batch 4 — Advanced Matching & Reconciliation
-- **Service**: [transaction_match_service.py](file:///d:/FDE_Training/Financial/app/services/transaction_match_service.py), [statement_service.py](file:///d:/FDE_Training/Financial/app/services/statement_service.py)
-- **Capabilities**:
-  - **Cross-Source Duplicate Detection**: Finds same-amount transactions across channels (e.g., Gmail alert + uploaded statement) within configurable hour windows and optionally consolidates `TransactionSource` records.
-  - **Refund-to-Purchase Matching**: Links `refund` credits back to original `expense` purchases without deleting either record.
-  - **Pending-to-Settled Matching**: Promotes `pending` holds to `reconciled` when settled posted transactions arrive.
-  - **Statement Balance & Line Reconciliation**: Checks `opening + credits - debits` (bank) vs `opening + debits - credits` (card) and matches extracted statement lines.
-  - **Human Review Queue**: Medium-confidence candidates (`suggested`) wait in `GET /api/v1/transaction-matches/review-queue` for explicit `/confirm` or `/reject`.
+`GET /accounts/summary` reports bank/cash/wallet balances as liquid assets and credit card balances as liabilities. A card account's balance is the amount owed. Available credit is based on the configured limit and outstanding debt. The application does not silently combine different currencies.
 
-### Batch 5 — Recurring Detection & Forecasting
-- **Service**: [scheduled_spend_service.py](file:///d:/FDE_Training/Financial/app/services/scheduled_spend_service.py)
-- **What it does**: Strips temporal tokens (month names/years) from historical transactions, clusters recurring payees by median day gap (`weekly`, `monthly`, `quarterly`, `yearly`) and amount stability, classifies `subscription`, `rent`, `salary`, `emi`, `utility`, or `other`, persists `ScheduledSpend` rules, and forecasts upcoming inflows/outflows via `GET /api/v1/recurring/forecast`.
+`balance_as_of` is the balance anchor. Account transaction creation/update code decides whether a transaction changes the current balance based on that anchor, with an explicit override available in selected workflows. A newer authoritative statement closing balance can replace the snapshot. Card-cycle summaries use the configured statement day, clamp invalid calendar days to the month length, calculate a current cycle and due date, and summarize card transactions/statement amounts.
+
+## Transaction representation
+
+`Transaction` requires a positive amount; sign is represented by `direction` (`debit` or `credit`). `kind` distinguishes `expense`, `income`, `refund`, `transfer`, and `card_payment`; `status` tracks `pending`, `posted`, or `reconciled`. Merchant, description, category/subcategory, payment method, notes, and timestamps provide searchable context.
+
+Income/expense analytics use both direction and kind. Internal transfers and card payments are excluded from purchase spending. A card bill payment is a cash movement from bank to card liability, not a new purchase. Refunds remain explicit credits and can be linked to their originating purchase.
+
+## Transaction lifecycle and intelligence
+
+### Normalization
+
+`TransactionNormalizationService` parses noisy bank/UPI/card narration into cleaner descriptions, merchant hints, reference numbers, date/currency/payment method, and inferred transaction kind. Preview endpoints do not mutate the ledger. Applying normalization preserves the original narration in notes for provenance.
+
+### Merchant identity
+
+`Merchant` is the canonical identity; `MerchantAlias` stores observed spellings. `MerchantService` resolves aliases and similarity candidates, can create a merchant, and tracks usage. Confirmed category overrides can update merchant defaults so future rows benefit from the correction. Merging a duplicate merchant moves its aliases/transaction references to the chosen identity.
+
+### Categories
+
+`TransactionCategorizationService` uses transaction kind and deterministic narration/category rules first, merchant category defaults next, and optional Groq classification for uncertain cases when enabled. It returns category, subcategory, confidence, and provenance. Batch categorization targets uncategorized transactions and should not overwrite an existing manual category. The `/categories/classify` path is a preview; category override is the explicit write path.
+
+### Matching and reconciliation
+
+`TransactionMatchService` scores candidate pairs using compatible account, amount, date window, merchant, reference, direction, and payment method signals. High-confidence matches can be confirmed by a supported automatic path; uncertain matches remain suggested for review. Operators can scan duplicates, refunds, or pending-to-settled transactions and inspect `/transaction-matches/review-queue`.
+
+Confirming a match links evidence/provenance and updates reconciliation state. Rejecting a suggestion keeps the rows separate. A statement row can correct a matched transaction's amount/date and attaches a statement source plus a confirmed match. Exact external references prevent importing the same statement line twice.
+
+### Transfers and card settlements
+
+`TransferService` creates a `Transfer` plus paired canonical outgoing/incoming transactions. Transfer type determines whether the pair is a self-transfer, card bill payment, cash withdrawal, or deposit. Reversal creates compensating entries rather than rewriting the original transfer. Since `transfer` and `card_payment` kinds are excluded from expense summaries, paired amounts do not inflate spending.
+
+### Recurring detection and forecasting
+
+`ScheduledSpend` represents an inferred/manual recurring item: name, category, expected amount, frequency, next due date, active state, and optional account. Detection groups normalized merchants, evaluates cadence and amount stability over transaction history, and can persist/update patterns. Forecast logic projects recurring events through the requested horizon and groups expected inflows, outflows, and net cashflow. Forecast quality depends on the completeness and correctness of transaction history and rule dates.
+
+## Assistant-entered transactions and statement authority
+
+The assistant's `record_transaction` tool creates a `manual_nl` source. Manual form creation uses `manual_form`. This distinction lets a complete statement import target only assistant-entered provisional records for the same account and statement period when no statement row represents them. Transactions already backed by a statement source and manual form entries are excluded. Period boundaries must both exist for this cleanup.
+
+## Main implementation locations
+
+- Models: [`app/models/transaction.py`](../app/models/transaction.py), [`transaction_source.py`](../app/models/transaction_source.py), [`transaction_match.py`](../app/models/transaction_match.py), [`financial_account.py`](../app/models/financial_account.py), [`credit_card.py`](../app/models/credit_card.py), [`transfer.py`](../app/models/transfer.py), [`merchant.py`](../app/models/merchant.py), [`scheduled_spend.py`](../app/models/scheduled_spend.py)
+- Services: [`transaction_service.py`](../app/services/transaction_service.py), [`transaction_normalization_service.py`](../app/services/transaction_normalization_service.py), [`transaction_categorization_service.py`](../app/services/transaction_categorization_service.py), [`transaction_match_service.py`](../app/services/transaction_match_service.py), [`scheduled_spend_service.py`](../app/services/scheduled_spend_service.py)
+- API: `/accounts`, `/credit-cards`, `/transactions`, `/merchants`, `/categories`, `/transfers`, `/transaction-matches`, and `/recurring`
+
+For complete relationships see [Domain model](domain-model.md); for statement-specific writes see [Statement import](STATEMENT_IMPORT_GUIDE.md).

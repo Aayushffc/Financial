@@ -1,68 +1,56 @@
-# FinSight AI — Documentation Hub
+# FinSight backend documentation
 
-Welcome to the complete technical and API validation documentation for **FinSight AI** (`d:\FDE_Training\Financial`). Every document in this folder is verified directly against the implemented codebase, database migrations (Alembic head `3bd4f8b6a968`), and automated test suite.
+This documentation is organized around the current implementation in `Financial/app`, the ORM models, and Alembic migrations. For local work start with the development guide; for product behavior start with features and workflows. FastAPI's generated OpenAPI at `/docs` is the authoritative request/response contract.
 
----
+## Start here
 
-## High-Level System Architecture
+| Document | Use it to understand |
+|---|---|
+| [Development guide](DEVELOPMENT.md) | Install/configure the API, database/migrations, worker, LangGraph Studio, and operational checks |
+| [Features and workflows](FEATURES_AND_WORKFLOWS.md) | Every main product area, source-of-truth rules, AI boundaries, external services |
+| [Domain model](domain-model.md) | Current ORM entities, relationships, tenant constraints, and ledger semantics |
+| [HTTP API reference](API_REFERENCE.md) | Route inventory, authentication expectations, status behavior, and OpenAPI link |
+| [End-to-end workflow guide](END_TO_END_JOURNEY_AND_API_TESTING.md) | A practical walkthrough from account setup to statements, documents, and assistant |
+
+## Architecture references
+
+| Document | Focus |
+|---|---|
+| [Ledger and transaction intelligence](ARCHITECTURE_LEDGER_AND_TRANSACTION_INTELLIGENCE.md) | Balances, transaction sources, merchants, categories, matching, transfers, recurring rules |
+| [Statement import](STATEMENT_IMPORT_GUIDE.md) | CSV/PDF parsing, worker jobs, preview, commit, reconciliation, and statement authority |
+| [Gmail ingestion](ARCHITECTURE_EMAIL_INGESTION.md) | OAuth, sync modes, classification, extraction, jobs, attachments, and retention |
+| [Gmail persistence model](gmail-ingestion.md) | Email tables, ownership constraints, idempotency, and lifecycle state |
+| [Document intelligence and RAG](ARCHITECTURE_RAG_AND_DOCUMENT_INTELLIGENCE.md) | Safe document ingestion, chunking, embeddings, search, citations, and limits |
+| [Assistant, LangGraph, MCP, and evaluation](ARCHITECTURE_AI_AGENT_MCP_EVAL_SECURITY.md) | Graph state/nodes, tools, persistent chat, Studio, MCP, benchmarks, and guardrails |
+| [API design](api-design.md) | Route/service/schema/repository boundaries and API conventions |
+| [System architecture](architecture.md) | Runtime processes, data flow, dependency boundaries, and deployment shape |
+
+## Design summary
 
 ```mermaid
-flowchart TB
-    subgraph Channels["1. External Channels & User Input"]
-        GMAIL["Gmail API (OAuth2 + Emails + PDF Attachments)"]
-        API["FastAPI REST API (/api/v1)"]
-        MCPCLIENT["MCP Clients (Claude Desktop / Cursor / Antigravity)"]
-    end
-
-    subgraph Ingestion["2. Ingestion & Document Intelligence"]
-        OAUTH["IntegrationService (Fernet OAuth Tokens)"]
-        SYNC["EmailSyncService + Classification + Extraction"]
-        DOCINT["DocumentIntelligenceService (In-Memory PDF + OTP Filter + Masking)"]
-    end
-
-    subgraph Storage["3. Neon PostgreSQL + pgvector"]
-        LEDGER["Canonical Ledger (Accounts, Cards, Transactions, Transfers, Statements, Matches, Recurring)"]
-        MERCH["Merchant Catalog (Merchants + Aliases)"]
-        VEC["RAG Store (FinancialDocument + DocumentChunk VECTOR 1536 + GIN FTS)"]
-        CONV["Conversational Store (AssistantConversation + AssistantMessage)"]
-    end
-
-    subgraph AI["4. AI Agent, Tools, Evaluation & Guardrails"]
-        RAG["FinancialRagService (Hybrid RRF + Reranker + Citations)"]
-        TOOLS["FinancialToolRegistry (9 Read-Only SQL + RAG Tools)"]
-        AGENT["LangGraph StateGraph (Planner -> Tools -> Finalizer)"]
-        MCPSRV["MCPServer (Tools + Resources + Prompts)"]
-        SEC["AI Security & Observability (Injection Guard, Redaction, Rate Limiter, Metrics)"]
-        EVAL["EvaluationService (RAG Recall/MRR + Agent Benchmark Suite)"]
-    end
-
-    GMAIL --> OAUTH --> SYNC
-    SYNC --> LEDGER
-    SYNC --> DOCINT
-    API --> LEDGER
-    API --> DOCINT --> VEC
-    VEC --> RAG
-    LEDGER --> TOOLS
-    RAG --> TOOLS
-    TOOLS --> AGENT
-    AGENT <--> CONV
-    TOOLS --> MCPSRV --> MCPCLIENT
-    SEC -. protects .-> AGENT
-    SEC -. protects .-> TOOLS
-    SEC -. protects .-> RAG
-    EVAL --> AGENT
-    EVAL --> RAG
+flowchart LR
+  FE[Next.js frontend] --> API[FastAPI /api/v1]
+  API --> SVC[Domain services]
+  SVC --> REPO[Repositories]
+  REPO --> DB[(PostgreSQL + pgvector)]
+  GMAIL[Gmail read-only OAuth] --> JOB[Durable ingestion jobs]
+  PDF[CSV/PDF upload] --> JOB
+  WORKER[Separate worker process] --> JOB
+  WORKER --> SVC
+  SVC --> LEDGER[Canonical ledger and evidence]
+  LEDGER --> SQLTOOLS[SQL assistant tools]
+  DB --> RAG[Document retrieval]
+  SQLTOOLS --> GRAPH[LangGraph assistant]
+  RAG --> GRAPH
+  GRAPH --> FE
 ```
 
----
+`FinancialAccount`, `Transaction`, and `TransactionSource` form the central financial data path. SQL is used for exact financial calculations; RAG is used for unstructured wording and evidence citations. The worker is a separate process for durable ingestion/import work and must share the API's database and code version.
 
-## Documentation Map
+## Frontend documentation
 
-| Guide | What It Covers | Best Used For |
-|---|---|---|
-| **[END_TO_END_JOURNEY_AND_API_TESTING.md](END_TO_END_JOURNEY_AND_API_TESTING.md)** | Complete 7-stage manual & API validation playbook with Mermaid sequence graphs, PowerShell/`curl` requests, expected outcomes, and multi-user boundary checks | **Start here before building the UI** |
-| **[API_REFERENCE.md](API_REFERENCE.md)** | Every active HTTP endpoint under `/api/v1` grouped by domain, method, role, request fields, and response shapes | API integration & Swagger cross-checks |
-| **[ARCHITECTURE_EMAIL_INGESTION.md](ARCHITECTURE_EMAIL_INGESTION.md)** | Gmail OAuth, `EmailSync` cursors, `IngestionJob` retries, classification, extraction, and in-memory attachment verification | Debugging Gmail sync & email extraction |
-| **[ARCHITECTURE_LEDGER_AND_TRANSACTION_INTELLIGENCE.md](ARCHITECTURE_LEDGER_AND_TRANSACTION_INTELLIGENCE.md)** | Accounts, credit card cycles, multi-source provenance, transfers, plus Phase 4 normalization, merchants, categorization, matching, and recurring detection | Understanding ledger math & reconciliation |
-| **[ARCHITECTURE_RAG_AND_DOCUMENT_INTELLIGENCE.md](ARCHITECTURE_RAG_AND_DOCUMENT_INTELLIGENCE.md)** | OTP skipping, PAN/CVV masking, in-memory PDF parsing, section chunking, Gemini `pgvector`, FTS RRF, reranking, and `[C#]` citations | Document Q&A & retrieval tuning |
-| **[ARCHITECTURE_AI_AGENT_MCP_EVAL_SECURITY.md](ARCHITECTURE_AI_AGENT_MCP_EVAL_SECURITY.md)** | Batch 4 SQL/RAG tools, Batch 5 LangGraph workflow, Batch 6 multi-turn conversations & clarifications, Batch 7 MCP server, Batch 8 evaluation, and Batch 9 security | Agent orchestration, MCP, evals & hardening |
+The frontend has a separate codebase and documentation: [user guide](../../Finance_FE/docs/USER_GUIDE.md) and [frontend architecture](../../Finance_FE/docs/FRONTEND_ARCHITECTURE.md). The frontend README links to local setup/deployment.
+
+## Keeping documentation accurate
+
+When changing a workflow, update the feature guide and the focused architecture page; when changing data fields, update the model guide; when changing routes/schemas, update the API reference. Document observed behavior and known external dependencies instead of planned behavior. Do not commit personal `.env` values, tokens, real financial data, raw imported attachments, or tracing payloads into docs.

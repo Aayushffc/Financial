@@ -1,53 +1,69 @@
-# RAG & Financial Document Intelligence Architecture (Phase 5 Batches 1–3)
+# Financial document intelligence and RAG
 
-FinSight AI deliberately separates **structured ledger data** (queried via SQL) from **unstructured financial documents** (bank/card statements, fee schedules, receipts, invoices, bank notices queried via RAG).
+FinSight stores structured financial facts in the ledger and uses retrieval-augmented generation (RAG) for text that needs to be read: statement clauses, fee schedules, receipt wording, notices, and email/document explanations. A vector search result is evidence, not a replacement for account or transaction SQL.
 
----
-
-## What Gets Embedded vs Queried via SQL
-
-| Data Type | Storage & Retrieval | Why |
-|---|---|---|
-| Individual transactions, balances, card utilization, category sums, recurring bills | **PostgreSQL SQL Ledger** | Exact arithmetic, multi-currency precision, zero approximation |
-| Bank statements, card statement terms, fee notices, receipts, invoices, financial emails | **PostgreSQL + `pgvector` Hybrid RAG** | Unstructured explanations, clauses, fee rules, and page/section Q&A |
-| Login OTPs, verification codes, `ignored` emails, raw PDF binary files | **Never stored in RAG / Disk** | Sensitive or irrelevant noise filtered out before indexing |
-
----
-
-## Document Processing & Retrieval Pipeline
+## Document lifecycle
 
 ```mermaid
-flowchart TB
-    subgraph Ingest["Batch 1: Document Intelligence"]
-        IN["Text / RawRecord / Base64 PDF"] --> FILTER{"OTP or Ignored?"}
-        FILTER -->|Yes| SKIP["Skipped (Zero Vectors Stored)"]
-        FILTER -->|No| PDF["If PDF: pypdf in BytesIO RAM -> Discard Raw PDF"]
-        PDF --> MASK["Mask Card PAN (XXXX-XXXX-XXXX-1234) & CVV"]
-        MASK --> HASH["Compute SHA-256 content_hash (Skip Unchanged)"]
-    end
-
-    subgraph Index["Batch 2: Section Chunking & pgvector"]
-        HASH --> CHUNK["Document-Aware Chunking (statement_overview, fee_information, transaction_section, terms_and_conditions, receipt_details)"]
-        CHUNK --> EMB["Gemini gemini-embedding-001 (1536 dims, L2-normalized, batch retry)"]
-        EMB --> DB["PostgreSQL: financial_documents + document_chunks (HNSW Cosine + GIN FTS)"]
-    end
-
-    subgraph Query["Batch 3: Hybrid Search, Reranking & Grounded Q&A"]
-        Q["POST /documents/search or /documents/query"] --> VEC["pgvector Cosine Search (Top Candidates)"]
-        Q --> FTS["PostgreSQL websearch_to_tsquery FTS (Top Candidates)"]
-        VEC --> RRF["Weighted Reciprocal Rank Fusion (0.65 sem + 0.35 kw)"]
-        FTS --> RRF
-        RRF --> RERANK["RerankService (RRF + Lexical + Bigrams + Section Fit + Recency)"]
-        RERANK --> CITE["Build [C1..Cn] Provenance Citations"]
-        CITE -->|"generate_answer=true"| LLM["Groq Grounded Synthesis (Reject Hallucinated Labels + Ledger Boundary Note)"]
-    end
+flowchart TD
+  IN[PDF, pasted text, or eligible raw email] --> DECODE[Decode and extract text]
+  DECODE --> NOISE{OTP, verification, or ignored content?}
+  NOISE -->|yes| SKIP[Return skipped; do not index]
+  NOISE -->|no| SAN[Normalize text and redact sensitive values]
+  SAN --> HASH[Compute content hash / deduplicate]
+  HASH --> SECTION[Detect document type and section headings]
+  SECTION --> CHUNK[Create bounded text chunks with page/section metadata]
+  CHUNK --> EMB[Gemini text embeddings when configured]
+  EMB --> STORE[(financial_documents + document_chunks)]
+  Q[Question] --> SEARCH[Semantic, keyword, or hybrid retrieval]
+  STORE --> SEARCH
+  SEARCH --> RANK[Rank/fuse candidates and optionally rerank]
+  RANK --> CITE[Return chunk excerpts and citations]
+  CITE --> SYNTH[Optional grounded Groq answer]
 ```
 
----
+## Ingestion paths
 
-## Key Design Details
+- **Text:** `POST /documents/ingest-text` sanitizes supplied text, applies OTP/noise checks, computes a content hash, creates document metadata, chunks it, and embeds when requested/configured.
+- **PDF:** `POST /documents/ingest-pdf` accepts base64 PDF bytes, extracts text with `pypdf` from memory, then follows the text indexing pipeline. Raw PDF bytes are not saved as a file.
+- **Synced email:** `POST /documents/ingest-raw-record/{id}` promotes eligible email content to a `FinancialDocument`. OTP/ignored content is rejected or skipped.
+- **Statement import:** optionally sends the imported statement file bytes through document extraction/indexing after ledger commit so the assistant can answer statement-specific language questions. This indexing is distinct from statement-row transaction writes.
 
-1. **In-Memory PDF Parsing Only**: `extract_pdf_text_in_memory` ([document_service.py](file:///d:/FDE_Training/Financial/app/modules/rag/document_service.py)) decodes base64 PDFs in `io.BytesIO`, extracts `[Page N]` tagged text (supporting optional password decryption), and immediately discards raw PDF bytes. Empty/scanned PDFs with no extractable text raise an explicit validation error rather than storing blank vectors.
-2. **Document-Aware Chunking**: `chunk_document_text` ([chunking_service.py](file:///d:/FDE_Training/Financial/app/modules/rag/chunking_service.py)) preserves headings like `Statement Summary`, `Account Information`, `Fee Information`, `Transaction Details`, and `Terms and Conditions` across pages, keeping `page_number` and `token_count` metadata on every `DocumentChunk`.
-3. **1536-Dimensional `pgvector` HNSW + FTS GIN**: Uses `EMBEDDING_DIMENSIONS = 1536` (`gemini-embedding-001`) so Neon PostgreSQL `pgvector` HNSW indexes stay cleanly under the 2000-dim limit while combining semantic recall with exact full-text search for merchant names, reference numbers, and card terms.
-4. **Reranking & Citation Integrity**: `RerankService` ([reranking_service.py](file:///d:/FDE_Training/Financial/app/modules/rag/reranking_service.py)) boosts exact lexical phrases, numeric codes, and section-type alignment (e.g., fee queries boost `fee_information`). During grounded Q&A ([service.py](file:///d:/FDE_Training/Financial/app/modules/rag/service.py)), any citation label outside the retrieved `[C1..Cn]` set is discarded, and ledger-sum questions always trigger an explicit `evidence_boundary_note`.
+The stored `FinancialDocument` contains metadata and cleaned text. `DocumentChunk` rows store bounded passages, optional embeddings, and metadata such as page, section, dates, source, and account. Content hashes support idempotent ingest/re-embed decisions.
+
+## Retrieval
+
+`DocumentRetrievalService` scopes candidates to the current user and applies optional filters for document/account/date/section/type.
+
+- **Keyword:** PostgreSQL full-text search. It does not require Gemini credentials.
+- **Semantic:** Embed the query and rank by pgvector similarity. It requires a configured Gemini key; otherwise the endpoint returns an external-service configuration error.
+- **Hybrid:** Runs semantic retrieval when available and keyword retrieval, fuses ranked results with reciprocal rank fusion, then optionally reranks using lexical overlap, query/section fit, and recency signals.
+
+Candidate count is bounded from `top_k`; response count remains bounded by `top_k`. The RAG tool calls evidence retrieval with answer generation disabled so the assistant's graph can synthesize once from the returned evidence.
+
+## Citations and answer boundary
+
+Each retrieved passage is returned with its document title/id, chunk, optional page number, and section. Query responses assign labels like `[C1]` and include evidence sufficiency and a boundary note. When `generate_answer=true`, the Groq synthesis prompt receives the retrieved passages and must cite those labels; hallucinated labels are not accepted as valid references. Answers also state the limit of available document evidence. A statement passage can explain a fee but does not prove the user's current balance; use ledger SQL for that.
+
+## Sensitive content handling
+
+The document pipeline filters OTP/verification noise and masks card/PAN/CVV-like values before indexing. The PDF parser processes bytes in memory. Gmail attachment metadata may be persisted, but file bytes are not written to local disk by these ingestion flows. Do not enable external tracing or send documents to model providers without considering the configured provider's data handling.
+
+## Configuration and failure modes
+
+- `GEMINI_API_KEY` and `EMBEDDING_MODEL` configure embeddings. A missing key prevents semantic search and embedding but leaves keyword search available.
+- `GROQ_API_KEY` is required only when asking the RAG service to synthesize an answer directly or when the LangGraph assistant needs model synthesis; evidence-only keyword search does not require it.
+- Image-only/scanned PDFs have no extractable text without OCR. Encrypted PDFs require the correct password for extraction. Unsupported font encodings/layouts can reduce extracted text quality; inspect extracted content and parser warnings rather than assuming indexing succeeded.
+- Embedding/indexing status is recorded on the document. Search can only return successfully indexed content.
+
+## Code map
+
+- [`document_service.py`](../app/modules/rag/document_service.py) — ingest, sanitize, PDF extraction, document metadata.
+- [`chunking_service.py`](../app/modules/rag/chunking_service.py) — section-aware chunk generation.
+- [`embedding_service.py`](../app/modules/rag/embedding_service.py) — embedding and persistence orchestration.
+- [`retrieval_service.py`](../app/modules/rag/retrieval_service.py) — semantic/keyword retrieval and fusion.
+- [`reranking_service.py`](../app/modules/rag/reranking_service.py) — final ranking adjustments.
+- [`service.py`](../app/modules/rag/service.py) and [`prompts.py`](../app/modules/rag/prompts.py) — citations and grounded query synthesis.
+- Models: [`financial_document.py`](../app/models/financial_document.py).
+
+Related guides: [AI/LangGraph](ARCHITECTURE_AI_AGENT_MCP_EVAL_SECURITY.md), [statement import](STATEMENT_IMPORT_GUIDE.md), and [API reference](API_REFERENCE.md).
