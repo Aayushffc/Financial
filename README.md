@@ -139,7 +139,9 @@ Do not use `create_all` as the production migration strategy. Apply migrations b
 
 ## Deployment notes
 
-The [Dockerfile](Dockerfile) builds the backend image and [`render.yaml`](render.yaml) describes the hosted API and worker services. Deploy the API and worker from compatible code and configuration, with both pointed at the same database. Run migrations once before sending traffic to code that depends on them. The frontend is deployed independently; set its public API URL and configure backend CORS and OAuth callbacks to match the actual frontend and backend domains.
+For full-stack local or self-hosted server deployment using Docker Compose (PostgreSQL with `pgvector`, Alembic migrations, API, worker, and frontend), see the root [Docker & `.env` Setup Guide](../DOCKER_AND_ENV_SETUP.md) and [`../docker-compose.yml`](../docker-compose.yml).
+
+The [Dockerfile](Dockerfile) builds the backend image (used by `migrate`, `api`, and `worker` in Compose; [`render.yaml`](render.yaml) is kept as a legacy Render reference). Deploy the API and worker from compatible code and configuration, with both pointed at the same database. Run migrations once before sending traffic to code that depends on them. The frontend is built separately in [`../Finance_FE/`](../Finance_FE/); set its public API URL and configure backend CORS and OAuth callbacks to match the actual frontend and backend domains.
 
 The worker's health route is a liveness signal only. Monitor job status, error messages, database connectivity, and API logs as well. AI and Gmail features depend on configured external services; keyword document search and manual statement workflows have different dependencies and may remain available when an optional provider is down.
 

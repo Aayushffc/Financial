@@ -81,4 +81,6 @@ Run the checks relevant to a change. Useful debugging order: check `/health/db`;
 
 ## Deployment
 
-The Render configuration is in [`render.yaml`](../render.yaml); the API and worker are separate services. Run migrations once per deployment before routing traffic. The frontend has a separate deployment; configure its public API base URL and configure the API's `CORS_ORIGINS`, `FRONTEND_URL`, and Gmail OAuth callback for the actual domains. See [backend README deployment notes](../README.md#deployment-notes) and [frontend README](../../Finance_FE/README.md#deployment).
+For self-hosted local-server deployment of the full stack (`db`, `migrate`, `api`, `worker`, `frontend`) via Docker Compose, see the [Docker & `.env` Setup Guide](../../DOCKER_AND_ENV_SETUP.md).
+
+The API and worker run from the same [Dockerfile](../Dockerfile) against the same database. Run migrations once per deployment before routing traffic. Configure the frontend's public API base URL and the API's `CORS_ORIGINS`, `FRONTEND_URL`, and Gmail OAuth callback for the actual host/domains. See [backend README deployment notes](../README.md#deployment-notes) and [frontend README](../../Finance_FE/README.md#deployment). ([`render.yaml`](../render.yaml) remains as a legacy Render reference.)
