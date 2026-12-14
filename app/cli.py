@@ -1,5 +1,7 @@
 """Command-line interface for running, managing, and inspecting the Financial Tracker."""
 
+import utils.transport
+import utils.session
 import argparse
 import asyncio
 import logging

@@ -1,8 +1,6 @@
 # Environment variables
-.env
 
 # IDE
-.vscode/
 .idea/
 
 # Python virtual environment
@@ -33,3 +31,5 @@ logs/
 
 # Trace Langchain
 .langgraph_api/
+config.bat
+node_modules
