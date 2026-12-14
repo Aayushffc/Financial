@@ -81,4 +81,4 @@ Run the checks relevant to a change. Useful debugging order: check `/health/db`;
 
 ## Deployment
 
-The Render configuration is in [`render.yaml`](../render.yaml); the API and worker are separate services. Run migrations once per deployment before routing traffic. The frontend has a separate deployment; configure its public API base URL and configure the API's `CORS_ORIGINS`, `FRONTEND_URL`, and Gmail OAuth callback for the actual domains. See [backend README deployment notes](../README.md#deployment-shape) and [frontend README](../../Finance_FE/README.md#deploy-on-vercel).
+The Render configuration is in [`render.yaml`](../render.yaml); the API and worker are separate services. Run migrations once per deployment before routing traffic. The frontend has a separate deployment; configure its public API base URL and configure the API's `CORS_ORIGINS`, `FRONTEND_URL`, and Gmail OAuth callback for the actual domains. See [backend README deployment notes](../README.md#deployment-notes) and [frontend README](../../Finance_FE/README.md#deployment).

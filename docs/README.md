@@ -6,6 +6,7 @@ This documentation is organized around the current implementation in `Financial/
 
 | Document | Use it to understand |
 |---|---|
+| [Project overview](PROJECT_OVERVIEW.md) | Concise explanation of backend responsibilities, data flow, and core domain boundaries |
 | [Development guide](DEVELOPMENT.md) | Install/configure the API, database/migrations, worker, LangGraph Studio, and operational checks |
 | [Features and workflows](FEATURES_AND_WORKFLOWS.md) | Every main product area, source-of-truth rules, AI boundaries, external services |
 | [Domain model](domain-model.md) | Current ORM entities, relationships, tenant constraints, and ledger semantics |
